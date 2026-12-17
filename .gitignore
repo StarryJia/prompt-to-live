@@ -1,0 +1,27 @@
+# Local environments and tools
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.env
+.env.*
+
+# Source photos, generated wallpapers and private job state
+inputs/
+output/
+work/
+*.plan.json
+*-checks.json
+*-check.jpg
+*-draft.jpg
+*-preview.mp4
+*.pvt/
+*.zip
+*.heic
+*.HEIC
+*.mov
+*.MOV
+*.rgb
+*.gray

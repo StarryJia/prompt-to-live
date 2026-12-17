@@ -1,0 +1,13 @@
+interface:
+  display_name: iPhone 实况锁屏壁纸
+  short_description: 用图片、视频或一句话制作实况壁纸，保留高清封面，检查唤醒动效与配对
+  default_prompt: 用 $iphone-live-wallpaper 把这张图做成 iPhone 实况锁屏壁纸，运镜自然，停在清晰的封面上。
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
