@@ -2,6 +2,8 @@
 
 用一张照片、一段短视频或一句描述，制作唤醒 iPhone 时会动的锁屏壁纸。**先看封面，满意后再生成实况照片。**
 
+画面和动效由 Agent 根据你的意图和可用工具创作，技能统一处理封面确认、运动时间轴、实况封装和校验。静态图需要 Agent 另行制作动效，脚本直接接收帧序列或视频。
+
 想反复使用，可以让 Agent 安装。想先试一张，可以直接在网页对话里做。**助手在云端制作时，你的设备无需安装 Python 或 FFmpeg。**
 
 已经装好？跳到[制作第一张壁纸](#制作第一张壁纸)。
@@ -14,7 +16,7 @@
 请帮我安装「iPhone 实况锁屏壁纸」（iphone-live-wallpaper）。
 https://github.com/StarryJia/prompt-to-live-photo
 
-请先检查仓库里的代码，再为我安装完整技能。已经装过就直接复用。
+请先检查仓库里的代码，再为我安装完整技能。已经装过请核对是否为支持 V2 封装的版本。
 请检查当前环境能否制作并导出实况照片，并告诉我以后开新对话能否直接使用。
 ```
 
@@ -86,6 +88,8 @@ https://github.com/StarryJia/prompt-to-live-photo
 3. 在「照片」中找到刚保存的实况照片，长按确认画面会动。
 4. 在 iOS 17 或更高版本中打开 **设置 → 墙纸 → 添加新墙纸 → 照片 → 实况照片**，选中它，打开播放按钮并轻点「添加」。熄屏后再唤醒，看看实际效果。
 
+**文件一直在加载？** 先关闭预览，重新打开解压后的完整 .pvt，再尝试存储。
+
 **相册能动，锁屏却不能播放？** 先用本机拍摄的实况照片试一下。如果只有新壁纸的播放按钮是灰色的，回到原对话，附上机型、iOS 版本和提示截图，请助手检查原始壁纸包。预览视频用于展示动作，锁屏的实际播放范围和速度由 iOS 决定。
 
 [Apple 锁屏设置指南](https://support.apple.com/zh-cn/120734) · [更多导入与排障方法](references/checks.md)
@@ -98,8 +102,9 @@ https://github.com/StarryJia/prompt-to-live-photo
 | 封面 | 1620 × 2880 PNG 确认稿，独立编码为 HEIC |
 | 动态 | 1080 × 1920 MOV，HEVC hvc1，60 fps，1 秒 |
 | 节奏 | 从 0 计数，动作集中在封面前的 13 帧（17–29），第 30 帧抵达封面并保持 |
-| 导入包 | ZIP 内含一个 .pvt，包含 HEIC、MOV 和 metadata.plist |
-| 检查 | 核对照片与视频配对、时间轨和停帧一致性，生成预览与检查图 |
+| 导入包 | V2 无压缩 ZIP 内含一个 .pvt，包含 HEIC、MOV 和 metadata.plist |
+| 检查 | 核对 EXIF 字段类型、ZIP 权限、配对、时间轨、静音和停帧一致性，生成预览与检查图 |
+| 运动连续性 | 提示亮度突变、局部闪动、停顿和定格前急变，供 Agent 回看。提示不会阻止导出，也无法保证锁屏可用 |
 
 13 帧是本项目的经验设置。请在目标 iPhone 上验证唤醒效果。封面的实际细节取决于原始素材的清晰度。
 
@@ -114,7 +119,7 @@ https://github.com/StarryJia/prompt-to-live-photo
 <details>
 <summary>展开查看环境要求和命令行示例</summary>
 
-需要 Python 3.10+、FFmpeg 和 ffprobe。推荐 FFmpeg 7.1，须带 libx264、libx265 和 AAC 编码器。用静态图片渲染运镜还需要 C++17 编译器。若 FFmpeg 不能解码 HEIC，请准备 heif-convert 或 ImageMagick。
+需要 Python 3.10+、FFmpeg 和 ffprobe。推荐 FFmpeg 7.1，须带 libx264、libx265 和 AAC 编码器。若 FFmpeg 不能解码 HEIC，请准备 heif-convert。成品检查也支持 ImageMagick。
 
 解压仓库 ZIP，在含有 `SKILL.md` 的目录打开 Bash，准备运行环境。
 
@@ -125,22 +130,21 @@ python3 -m pip install -r requirements.txt
 mkdir -p inputs output
 ```
 
-把雪山照片放到 `inputs/peak.jpg`，先生成静态封面。
+将至少有 14 帧有效画面的 SDR 短片放到 `inputs/video.mp4`。默认从末尾约两秒选择画面，以最后一帧制作静态封面。
 
 ```bash
-python3 scripts/live.py cover inputs/peak.jpg --reserve .25 --out output/Summit.png
+python3 scripts/live.py cover inputs/video.mp4 --out output/Cover.png
 ```
 
-打开 `output/Summit.png` 检查取景。保留原图、封面和同名的 `.plan.json` 文件。确认后复制上一步输出的 `cover_sha256` 值，在下面的提示中粘贴，用于核对封面版本。
+打开 `output/Cover.png` 检查取景。保留原视频、封面和同名的 `.plan.json` 文件。确认后复制上一步输出的 `cover_sha256` 值，在下面的提示中粘贴，用于核对封面版本。
 
 ```bash
 read -r -p "粘贴已确认封面的 cover_sha256 " OK
-python3 scripts/live.py animate output/Summit.png --confirmed "$OK" \
-  --source inputs/peak.jpg --peak .49 .37 --arc 28 --push .25 \
-  --cloud .64 --wind .35 --density .75 --out output/Summit-v1
-python3 scripts/live.py check output/Summit-v1.zip
+python3 scripts/live.py animate output/Cover.png --confirmed "$OK" \
+  --source inputs/video.mp4 --out output/Live-v1
+python3 scripts/live.py check output/Live-v1.zip
 ```
 
-示例假设峰顶位于画面宽度的 49%、高度的 37%。按实际位置修改 `--peak`。单张照片只能估计表面几何，若边缘变形，先减小环绕角度。视频输入、独立景深图和自定义帧序列见[操作手册](references/run.md)。
+如果从静态图开始，先用 `cover` 生成确认稿。确认后由 Agent 自行制作 14 张有序画面或对齐封面的短片，分别通过 `--poses` 或 `--clip` 封装。详见[操作手册](references/run.md)。
 
 </details>

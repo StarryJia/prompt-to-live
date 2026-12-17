@@ -3,14 +3,15 @@ import json
 import plistlib
 import struct
 import subprocess
+import time
 import uuid
 import zipfile
-from PIL import Image
 from records import SETUP, RECORD
 
 W, H = 1080, 1920
 SW, SH = 1620, 2880
 FPS, COUNT, KEY, SCALE = 60, 60, 30, 600
+MOTION = 13
 STEP = SCALE // FPS
 PACKINFO = {"PFVideoComplementMetadataVersionKey": "1"}
 ID_KEY = b'com.apple.quicktime.content.identifier'
@@ -80,11 +81,28 @@ def exif_payload(uid):
     # 0x0011 is decimal 17 in the big-endian Apple MakerNote directory.
     ident = uid.encode('ascii') + b'\0'
     note = b'Apple iOS\0\0\1MM' + h(1, 17, 2) + u(len(ident), 32, 0) + ident
-    ex = Image.Exif()
-    ex[0x112] = 1
-    ex[0x8769] = {0x927C: note, 0xA001: 1, 0xA002: SW, 0xA003: SH,
-                  0x9000: b'0232'}
-    return u(6) + ex.tobytes()
+    # V2 uses fixed TIFF-relative offsets. Pillow can infer BYTE (1) instead
+    # of UNDEFINED (7) for MakerNote, even when the decoded UUID is identical.
+    tiff = (b'MM' + h(42) + u(8) + h(8)
+            + h(0x010F,2) + u(6,110)             # Make
+            + h(0x0112,3) + u(1) + h(1,0)        # Orientation
+            + h(0x011A,5) + u(1,116)
+            + h(0x011B,5) + u(1,124)
+            + h(0x0128,3) + u(1) + h(2,0)
+            + h(0x0131,2) + u(27,132)            # Software
+            + h(0x0213,3) + u(1) + h(1,0)
+            + h(0x8769,4) + u(1,160) + u(0)      # Exif IFD
+            + b'Apple\0' + u(72,1,72,1) + b'ChatGPT Live Photo artwork\0\0')
+    exif = (h(7)
+            + h(0x9000,7) + u(4) + b'0232'
+            + h(0x9101,7) + u(4) + bytes([1,2,3,0])
+            + h(0x927C,7) + u(len(note),250)
+            + h(0xA000,7) + u(4) + b'0100'
+            + h(0xA001,3) + u(1) + h(1,0)
+            + h(0xA002,3) + u(1) + h(SW,0)
+            + h(0xA003,3) + u(1) + h(SH,0)
+            + u(0) + note + b'\0')
+    return u(6) + b'Exif\0\0' + tiff + exif
 
 
 def encode_hevc(frames, dest, still=False):
@@ -204,9 +222,13 @@ def create(frames, cover, name, tmp):
     still = make_heic(cover,uid,tmp)
     dest = tmp/'result.zip'
     base = f"{name}.pvt/"
-    with zipfile.ZipFile(dest, 'x', compression=zipfile.ZIP_STORED) as z:
-        z.writestr(base, b"")
-        z.writestr(base + name + '.HEIC', still)
-        z.writestr(base + name + '.MOV', movie)
-        z.writestr(base + 'metadata.plist', plistlib.dumps(PACKINFO))
+    entries = [('', b''), (name + '.HEIC', still), (name + '.MOV', movie),
+               ('metadata.plist', plistlib.dumps(PACKINFO))]
+    stamp = time.localtime()[:6]
+    with zipfile.ZipFile(dest, 'x') as z:
+        for filename, data in entries:
+            item = zipfile.ZipInfo(base + filename, stamp)
+            item.create_system = 3  # Unix permissions, including on Windows
+            item.external_attr = (0o40755 << 16 | 0x10) if item.is_dir() else 0o100644 << 16
+            z.writestr(item, data, compress_type=zipfile.ZIP_STORED)
     return dest

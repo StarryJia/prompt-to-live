@@ -9,8 +9,8 @@ import tempfile
 import uuid
 import zipfile
 import shutil
-from pair import (KEY, COUNT, FPS, SCALE, STEP, W, H, SW, SH, PACKINFO, ID_KEY,
-                  INFO_KEY, TIME_KEY, TRANSFORM, boxes, sub, mebx_data, ff, run, probe, u, h)
+from pair import (KEY, COUNT, MOTION, FPS, SCALE, STEP, W, H, SW, SH, PACKINFO, ID_KEY,
+                  INFO_KEY, TIME_KEY, TRANSFORM, boxes, sub, exif_payload, mebx_data, ff, run, probe, u, h)
 
 
 def need(test, msg):
@@ -18,12 +18,18 @@ def need(test, msg):
         raise ValueError(msg)
 
 
-def unpack(path, tmp):
+def unpack(path, tmp, strict=False):
     # Never extract user-controlled paths. No symlinks, parent-relative names or nested archives.
     path = Path(path)
     if path.is_file() and path.suffix.lower() == '.mov':
         return path, None, None
     if path.is_dir():
+        if strict:
+            names = [path.stem + '.MOV', path.stem + '.HEIC', 'metadata.plist']
+            files = [path/name for name in names]
+            need(path.suffix=='.pvt' and set(path.iterdir())==set(files) and
+                 all(p.is_file() and not p.is_symlink() for p in files), 'Invalid .pvt directory')
+            return tuple(files)
         entries = {p.name:p for p in path.iterdir() if p.is_file() and not p.is_symlink()}
         return tuple(next((v for k,v in entries.items() if k.lower().endswith(e)),None)
                      for e in ('.mov','.heic','metadata.plist'))
@@ -32,6 +38,16 @@ def unpack(path, tmp):
         need(len(items)==3 and sum(i.file_size for i in items) < 160*1024**2, "Expected one small .pvt in ZIP")
         root = PurePosixPath(items[0].filename).parent
         need(len(root.parts)==1 and root.suffix.lower()=='.pvt' and not root.is_absolute(), "Missing top-level .pvt")
+        if strict:
+            base = root.stem + '.pvt/'
+            expected = {base, base + root.stem + '.HEIC', base + root.stem + '.MOV', base + 'metadata.plist'}
+            need(len(z.infolist())==4 and set(z.namelist())==expected and '\\' not in base,
+                 "Expected one V2 .pvt directory and three matching files")
+            for item in z.infolist():
+                attrs = (0o40755 << 16 | 0x10) if item.is_dir() else 0o100644 << 16
+                need(item.create_system==3 and item.external_attr==attrs, 'Invalid V2 ZIP permissions')
+                need(item.compress_type==zipfile.ZIP_STORED and (not item.is_dir() or item.file_size==0),
+                     'Expected uncompressed V2 ZIP entries')
         paths = {}
         for item in items:
             name = PurePosixPath(item.filename)
@@ -43,7 +59,7 @@ def unpack(path, tmp):
     return paths['.mov'], paths['.heic'], paths['.plist']
 
 
-def still_id(path):
+def still_id(path, strict=False):
     # Follow the metadata item location rather than matching arbitrary UUID-like strings.
     data = path.read_bytes()
     meta = sub(data,b'meta')[4:]
@@ -58,8 +74,13 @@ def still_id(path):
     ex = Image.Exif()
     ex.load(entry[4:])
     note = ex.get_ifd(0x8769).get(0x927c,b'')
-    need(note.startswith(b'Apple iOS\0\0\1MM'+h(1,17,2)+u(37,32)) and note[68:]==b'\0', "Apple MakerNote tag 17 missing")
-    return note[32:68].decode('ascii')
+    need(isinstance(note,bytes) and note.startswith(b'Apple iOS\0\0\1MM'+h(1,17,2)+u(37,32,0))
+         and note[68:]==b'\0', "Apple MakerNote tag 17 missing")
+    uid = note[32:68].decode('ascii')
+    if strict:
+        # Pillow returns bytes for both BYTE and UNDEFINED. Check the encoded types too.
+        need(len(entry)==n and entry==exif_payload(uid), 'V2 EXIF mismatch (Apple Make, MakerNote type 7 or layout)')
+    return uid
 
 
 def mov_summary(mov):
@@ -136,17 +157,77 @@ def sheet(frames, dest, first, end):
     canvas.save(dest,quality=92)
 
 
-def validate(path, work, motion=13, preview=None, board=None):
-    need(4<=motion<=KEY, 'Bad motion length')
-    mov,still,pl = unpack(path,work)
+def continuity(frames):
+    """Describe decoded motion for review. These observations never gate export."""
+    first=KEY-MOTION
+    diff=np.abs(np.diff(frames.astype('int16'),axis=0)).mean((1,2,3))
+    active=diff[first:KEY]
+    typical=np.median(active)
+    peak=first+1+int(active.argmax())
+    flags=[]
+    if typical<=.035:
+        flags.append('Check for very little movement in the wake window')
+    elif np.any(active[1:-1]<max(.04,typical*.10)):
+        flags.append('Check repeated or nearly static interior frames')
+    if max(diff[:first].max(),diff[KEY:].max())>=1.2:
+        flags.append('Inspect movement during the opening or ending hold')
+    if active.max()>max(1.2,3.5*typical):
+        flags.append(f'Check for an abrupt cut or exposure change at frames {peak-1}-{peak}')
+    if active[-1]>max(1.0,1.6*typical):
+        flags.append(f'Inspect the stop into the cover at frames {KEY-1}-{KEY}')
+
+    # Compare whole-frame and regional brightness changes to this clip's own spread.
+    y=frames[first:KEY+1] @ np.array([.2126,.7152,.0722],dtype=np.float32)
+    n,height,width=y.shape
+    tiles=y.reshape(n,8,height//8,5,width//5).mean((2,4))
+    luma=np.diff(y.mean((1,2)))
+    jumps=np.abs(np.diff(tiles,axis=0)-luma[:,None,None]).max((1,2))
+    for label,steps in [('brightness',abs(luma)),('local brightness',jumps)]:
+        median=np.median(steps)
+        mad=np.median(abs(steps-median))
+        # Allow one 8-bit level of noise even when the robust spread is zero.
+        if steps.max()>median+max(1,3*1.4826*mad):
+            k=first+int(steps.argmax())
+            flags.append(f'Inspect a sudden {label} change at frames {k}-{k+1}')
+
+    # A region can brighten and return while the rest of the shot keeps darkening.
+    low,high=np.minimum(tiles[0],tiles[-1]),np.maximum(tiles[0],tiles[-1])
+    extra=tiles-np.clip(tiles,low,high)
+    t,r,c=map(int,np.unravel_index(abs(extra).argmax(),extra.shape))
+    amplitude=float(extra[t,r,c])
+    excursion=None
+    if abs(amplitude)>=1:
+        half=extra[:,r,c]*np.sign(amplitude)>=abs(amplitude)/2
+        left=np.flatnonzero(~half[:t])[-1]+1
+        right=t+np.flatnonzero(~half[t:])[0]
+        excursion=dict(frame=first+t,row=r+1,column=c+1,delta=round(amplitude,2),
+                       half_height_frames=int(right-left))
+        if first+t>peak and abs(amplitude-np.median(extra[t]))>max(1,np.median(jumps)):
+            flags.append(f'Inspect local brightness reversal at frame {first+t} '
+                         f'(row {r+1}, column {c+1}) after peak frame change at {peak}')
+    metrics=dict(peak_change_frame=peak,luma_steps=[round(float(v),2) for v in luma],
+                 local_excursion=excursion)
+    return dict(motion_steps=[round(float(v),3) for v in active],continuity=metrics,review=flags)
+
+
+def validate(path, work, preview=None, board=None):
+    mov,still,pl = unpack(path,work,strict=True)
     need(pl and still and plistlib.loads(pl.read_bytes())==PACKINFO, "PVT metadata.plist missing/invalid")
+    uid = still_id(still,strict=True)
     info,streams,packets,raw = mov_summary(mov)
-    uid = still_id(still)
     need(str(uuid.UUID(uid)).upper()==uid and info['id']==uid,"HEIC and MOV identifiers differ")
     need([s.get('codec_tag_string') for s in streams]==['hvc1','mp4a','mebx','mebx'], "Expected HEVC, AAC, and two mebx tracks")
     v = streams[0]
-    need((v['width'],v['height'],v['pix_fmt'])==(W,H,'yuv420p') and
+    need(v.get('codec_name')=='hevc' and (v['width'],v['height'],v['pix_fmt'])==(W,H,'yuv420p') and
          Fraction(v['avg_frame_rate'])==FPS and v['duration_ts']==SCALE, "Movie format mismatch")
+    need(all(v.get(k)=='bt709' for k in ('color_space','color_transfer','color_primaries')),
+         'Expected SDR BT.709 video')
+    audio = streams[1]
+    need(audio.get('codec_name')=='aac' and audio.get('channels')==2 and
+         audio.get('sample_rate')=='44100' and audio.get('time_base')=='1/44100' and
+         audio.get('duration_ts')==44100, 'Expected one second of stereo AAC')
+    pcm = ff('-i',mov,'-map','0:a:0','-t','1','-f','s16le','-')
+    need(len(pcm)==44100*2*2 and not any(pcm), 'Expected silent AAC')
     t = [i for k,i in boxes(sub(raw,b'moov')) if k==b'trak']
     for i in [0,2,3]:
         need(streams[i]['time_base']=='1/600', "Timing drift")
@@ -170,34 +251,23 @@ def validate(path, work, motion=13, preview=None, board=None):
     match=Image.frombytes('RGB',(W,H),rgb).resize((270,480),Image.Resampling.LANCZOS)
     mean,p98=compare(still_rgb,match)
     need(mean<5 and p98<20, f"Cover jump or color mismatch: {mean=}, {p98=}")
-    first=KEY-motion
-    diff=np.abs(np.diff(frames.astype('int16'),axis=0)).mean((1,2,3))
-    active=diff[first:KEY]
-    need(np.median(active)>.035 and np.count_nonzero(active>.035)>=min(4, motion), "No visible change in wake window")
-    need(max(diff[:first].max(initial=0),diff[KEY:].max(initial=0)) < 1.2, "Opening or ending hold jumped")
-    flags=[]
-    if np.any(active[1:-1]<max(.04,np.median(active)*.10)):
-        flags.append('Check repeated or nearly static interior frames')
-    if np.max(active)>max(1.2,3.5*np.median(active)):
-        flags.append('Check for an abrupt cut or exposure change')
-    if active[-1]>max(1.0,1.6*np.median(active)):
-        flags.append('Inspect the stop into the cover')
+    first=KEY-MOTION
+    info.update(continuity(frames))
     for edge in (frames[:,:,0:4],frames[:,:,-4:],frames[:,:4],frames[:,-4:]):
         if (np.std(edge.astype('float32'),axis=(1,2,3))<1.0).any():
-            flags.append('Inspect flat edges or letterboxing')
+            info['review'].append('Inspect flat edges or letterboxing')
             break
     if board:
         sheet(frames,board,first,KEY)
     if preview:
         # Illustrative center crop at a readable speed. Never encode guides or UI into the Live Photo.
         vf=(f"trim=start_frame={first}:end_frame={KEY+1},crop=886:1920:96:0,"
-            f"scale=540:1170:flags=lanczos,setsar=1,setpts=(PTS-STARTPTS)*{48/motion:.7f},"
+            f"scale=540:1170:flags=lanczos,setsar=1,setpts=(PTS-STARTPTS)*{48/MOTION:.7f},"
             "fps=30,tpad=stop_mode=clone:stop_duration=0.9,format=yuv420p")
         ff('-i',mov,'-map','0:v:0','-an','-vf',vf,'-c:v','libx264','-crf','16',
            '-threads','3','-movflags','+faststart',preview)
     info.update(status="file checks passed, iPhone wake untested",poster=KEY,
-                cover_size=[SW,SH],cover_mae=mean,cover_error_p98=p98,first=first,
-                motion_steps=[round(float(i),3) for i in active],review=flags)
+                cover_size=[SW,SH],cover_mae=mean,cover_error_p98=p98,first=first)
     return info
 
 
