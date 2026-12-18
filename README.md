@@ -17,13 +17,12 @@
 ## 效果展示
 
 <p align="center">
-  <img src="assets/lock-screen.webp" width="540" alt="两部 iPhone 同步亮屏解锁，左侧云雾掠过雪峰，右侧星舰穿云而来，随后熄屏循环">
+  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/Dawn-Ridgeflow-HD.zip"><img src="assets/Dawn-Ridgeflow-HD.webp" width="36%" alt="点击下载「雪山流云」实况壁纸"></a>
+  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/NabooV2-Afterglow.zip"><img src="assets/NabooV2-Afterglow.webp" width="36%" alt="点击下载「星舰降临」实况壁纸"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/Dawn-Ridgeflow-HD.zip">下载「雪山流云」</a>（左） ·
-  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/NabooV2-Afterglow.zip">下载「星舰降临」</a>（右）<br>
-  <sub>锁屏模拟预览中的关键动作已慢放至原速的 1/8，下载的壁纸保留原速。<a href="#在-iphone-上设为锁屏">查看设置步骤</a></sub>
+  <sub>点击预览图下载原速壁纸。锁屏模拟预览中的关键动作已慢放至原速的 1/8。<a href="#在-iphone-上设为锁屏">查看设置步骤</a></sub>
 </p>
 
 ## 快速开始
@@ -46,7 +45,12 @@ https://github.com/StarryJia/prompt-to-live-photo
 ## 在 iPhone 上设为锁屏
 
 1. 将**壁纸 ZIP** 存到「文件」App，轻点解压。
-2. 打开完整的 `.pvt`，点分享按钮或文件名旁的菜单，选择「存储到照片」。
+2. 打开解压后的 `.pvt` 文件，轻点顶部文件名旁的下拉箭头，选择「存储到照片」（Save to Photos）。
 3. 在 iOS 17 或更高版本中，前往「设置 → 墙纸 → 添加新墙纸 → 照片 → 实况照片」，选中壁纸，开启播放并轻点「添加」。
+
+<p align="center">
+  <a href="assets/iphone-setup.png"><img src="assets/iphone-setup.png" width="720" alt="锁屏设置示意图，红框依次标出壁纸 ZIP、存储到照片、播放和添加按钮"></a><br>
+  <sub>操作示意图，点击放大。按钮位置可能随 iOS 版本变化。</sub>
+</p>
 
 [导入与排障](references/checks.md) · [技能说明](SKILL.md) · [技术来源与许可](scripts/records.py)
