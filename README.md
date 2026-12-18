@@ -1,6 +1,18 @@
-# Prompt to Live Photo · iPhone 实况锁屏壁纸
+<h1 align="center">Prompt to Live Photo</h1>
 
-给 AI 一张照片、一段短视频或一句描述，做一张唤醒 iPhone 时会动的锁屏壁纸。
+<p align="center"><strong>iPhone 实况锁屏壁纸生成器</strong></p>
+
+<p align="center">
+  <a href="#在-iphone-上设为锁屏"><img src="https://img.shields.io/badge/iOS-17%2B-000000?logo=apple&amp;logoColor=white" alt="iOS 17+"></a>
+  <a href="SKILL.md"><img src="https://img.shields.io/badge/AI-Agent%20Skill-7C3AED" alt="AI Agent Skill"></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Supported-Web%20%26%20Mobile-16803C" alt="Supported on Web &amp; Mobile"></a>
+  <a href="https://github.com/StarryJia/prompt-to-live-photo/stargazers"><img src="https://img.shields.io/github/stars/StarryJia/prompt-to-live-photo?style=flat&amp;logo=github&amp;label=Stars&amp;color=FACC15" alt="GitHub Stars"></a>
+</p>
+
+<p align="center">
+  用一张照片、一段视频或一句描述，让你的锁屏动起来。<br>
+  支持本地 Agent，也能直接在 AI 网页版或手机 App 中使用，无需手动配置环境。
+</p>
 
 ## 效果展示
 
