@@ -19,6 +19,8 @@ work/
 *-preview.mp4
 *.pvt/
 *.zip
+!/assets/Dawn-Ridgeflow-HD.zip
+!/assets/NabooV2-Afterglow.zip
 *.heic
 *.HEIC
 *.mov
