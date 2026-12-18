@@ -17,8 +17,9 @@
 ## 效果展示
 
 <p align="center">
-  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/Dawn-Ridgeflow-HD.zip"><img src="assets/Dawn-Ridgeflow-HD.webp" width="36%" alt="点击下载「雪山流云」实况壁纸"></a>
-  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/NabooV2-Afterglow.zip"><img src="assets/NabooV2-Afterglow.webp" width="36%" alt="点击下载「星舰降临」实况壁纸"></a>
+  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/Dawn-Ridgeflow-HD.zip"><img src="assets/Dawn-Ridgeflow-HD.webp" width="29%" alt="点击下载「雪山流云」实况壁纸"></a>
+  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/Star-Destroyer-Hyperspace.zip"><img src="assets/Star-Destroyer-Hyperspace.webp" width="31%" alt="点击下载「歼星舰跃迁」实况壁纸"></a>
+  <a href="https://github.com/StarryJia/prompt-to-live-photo/raw/refs/heads/main/assets/NabooV2-Afterglow.zip"><img src="assets/NabooV2-Afterglow.webp" width="29%" alt="点击下载「星舰降临」实况壁纸"></a>
 </p>
 
 <p align="center">
