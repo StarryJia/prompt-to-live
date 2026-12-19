@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare a poster, stop for user approval, then package an iPhone Live Photo."""
+"""Prepare a poster, preview the wake effect, then package the reviewed motion."""
 import argparse
 import hashlib
 import io
@@ -15,7 +15,7 @@ import zipfile
 import numpy as np
 from PIL import Image, ImageOps, ImageCms
 from pair import W,H,SW,SH,KEY,COUNT,MOTION,probe,ff,run,create
-from check import CheckFailure, validate, inspect, need, compare, sheet
+from check import CheckFailure, validate, inspect, need, compare, sheet, continuity, wake_preview
 
 RESAMPLE=Image.Resampling.LANCZOS
 MOVIES={'.mov','.mp4','.m4v','.mkv','.webm','.gif','.avi'}
@@ -132,7 +132,10 @@ def prepare(a):
 
 def poses(a):
     if a.poses:
-        paths=sorted(p for p in a.poses.iterdir() if p.is_file() and p.suffix.lower() in IMAGES)
+        # A draft may have been saved alongside its input poses.
+        guides={a.out.with_name(a.out.name+ext).resolve() for ext in ('-draft.jpg','-transitions.jpg')}
+        paths=sorted(p for p in a.poses.iterdir() if p.is_file() and p.suffix.lower() in IMAGES
+                     and p.resolve() not in guides)
         need(len(paths)==MOTION+1,f"Expected {MOTION+1} ordered stills (including the final pose)")
         return (fit(rgb(p),(.5,.5)) for p in paths)
     if a.clip:
@@ -161,34 +164,51 @@ def animate(a):
          len(name.encode('utf-8'))<=100 and all(c.isalnum() or c in '-_.' for c in name), 'Use a short output stem, e.g. Live-v1')
     def dest(ext):
         return a.out.with_name(name+ext)
-    board=dest('-draft.jpg' if a.draft else '-check.jpg')
-    outputs=[board] if a.draft else [dest('.zip'),dest('-preview.mp4'),board,dest('-checks.json')]
+    draft=a.confirmed_motion is None
+    board=dest('-draft.jpg' if draft else '-check.jpg')
+    outputs=([dest('-draft.mp4'),board,dest('-transitions.jpg')] if draft else
+             [dest('.zip'),dest('-preview.mp4'),board,dest('-checks.json')])
     unique(outputs)
     with tempfile.TemporaryDirectory(dir=a.out.resolve().parent) as td:
         tmp=Path(td).resolve()
         sequence=[]
         for im in poses(a):
-            if a.draft:
-                sequence.append(np.array(im.resize((270,480),RESAMPLE)))
-            else:
-                sequence.append(im.resize((W,H),RESAMPLE))
+            sequence.append(im.resize((W,H),RESAMPLE))
         errors=compare(cover,im.resize((270,480),RESAMPLE))
         need(errors[0]<3.5 and errors[1]<14, f"Motion end differs from approved cover: {errors}. Align the poses or use the poster itself.")
-        if a.draft:
-            sheet(sequence,board,0,MOTION)
-            return dict(status='post-approval motion draft',board=str(board))
         # Always source the landing frame and held tail from the approved lossless PNG.
         sequence[-1]=cover.resize((W,H),RESAMPLE)
+        fingerprint=hashlib.sha256(a.confirmed.encode('ascii'))
+        for frame in sequence:
+            fingerprint.update(frame.tobytes())
         frames=[sequence[0]]*(KEY-MOTION)+sequence+[sequence[-1]]*(COUNT-1-KEY)
         need(len(frames)==COUNT,'Timing profile error')
-        package=create(frames,cover,name,tmp)
         preview=tmp/'preview.mp4'
         qc=tmp/'qa.jpg'
-        result=validate(package,tmp,preview,qc)
-        result.update(approved_png_sha256=a.confirmed,landing_error=errors,zip_sha256=digest(package))
+        transitions=tmp/'transitions.jpg'
+        if draft:
+            wake_preview(sequence,preview,transitions)
+        else:
+            need(dest('-draft.mp4').is_file(),'Missing motion preview. Use the reviewed output stem or preview again.')
+            shutil.copyfile(dest('-draft.mp4'),preview)
+        fingerprint.update(digest(preview).encode('ascii'))
+        motion=fingerprint.hexdigest()
+        if draft:
+            small=np.stack([np.asarray(f.resize((270,480),RESAMPLE)) for f in frames])
+            sheet(small,qc,KEY-MOTION,KEY)
+            # Copy so outputs inherit the destination permissions outside the private temp directory.
+            for src,dst in zip([preview,qc,transitions],outputs):
+                shutil.copyfile(src,dst)
+            return dict(status='WAIT_FOR_MOTION_APPROVAL',motion_sha256=motion,preview=str(outputs[0]),
+                        board=str(board),transitions=str(outputs[2]),**continuity(small))
+        need(a.confirmed_motion==motion,'Motion or preview changed. Review the new motion before packaging.')
+        package=create(frames,cover,name,tmp)
+        result=validate(package,tmp,board=qc)
+        result.update(approved_png_sha256=a.confirmed,motion_sha256=motion,
+                      landing_error=errors,zip_sha256=digest(package))
         (tmp/'qc.json').write_text(json.dumps(result,indent=2)+'\n')
         for src,dst in zip([package,preview,qc,tmp/'qc.json'],outputs):
-            shutil.move(src,dst)
+            shutil.copyfile(src,dst)
         return dict(files=list(map(str,outputs)),**result)
 
 
@@ -248,7 +268,7 @@ def main():
     c.add_argument('source',type=Path)
     c.add_argument('--kind',choices=['auto','video','image'],default='auto')
     c.add_argument('--out',type=Path,required=True)
-    m=modes.add_parser('animate',help='Package the approved PNG with a frame sequence or video.')
+    m=modes.add_parser('animate',help='Preview motion first, then package with --confirmed-motion.')
     m.add_argument('cover',type=Path)
     m.add_argument('--confirmed',required=True,metavar='APPROVED_PNG_SHA256')
     m.add_argument('--out',type=Path,required=True,metavar='STEM')
@@ -261,7 +281,9 @@ def main():
         parser.add_argument('--start',type=float)
         parser.add_argument('--end',type=float)
         parser.add_argument('--reverse',action='store_true')
-    m.add_argument('--draft',action='store_true',help='Only inspect motion after approval at low resolution')
+    review=m.add_mutually_exclusive_group()
+    review.add_argument('--draft',action='store_true',help='Preview only (default)')
+    review.add_argument('--confirmed-motion',metavar='MOTION_SHA256',help='Package the reviewed draft with the same --out stem')
     check=modes.add_parser('check',help='Strict check of a V2 ZIP or unpacked .pvt')
     check.add_argument('path',type=Path)
     r=modes.add_parser('report',help='Recheck a ZIP and save device feedback as a local Markdown issue report')

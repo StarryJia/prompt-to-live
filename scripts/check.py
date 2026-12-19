@@ -1,7 +1,7 @@
 """Validate generated packages, and summarize the timing of comparison MOVs."""
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 import numpy as np
 import plistlib
 import struct
@@ -162,6 +162,44 @@ def sheet(frames, dest, first, end):
     canvas.save(dest,quality=92)
 
 
+def wake_preview(sequence, dest, transitions=None):
+    """Simulate one wake. The interpolated pictures never enter the paired MOV."""
+    # A 30 fps preview with a gradual ease into the still, averaging 8x slow motion.
+    # Two extra poses give minterpolate lookahead at the end of the window.
+    pixels=b''.join(ImageOps.fit(im,(540,1170),method=Image.Resampling.LANCZOS).tobytes()
+                    for im in sequence)
+    vf=("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,tpad=stop_mode=clone:stop=2,"
+        f"settb=1/30,setpts='3*N+round({MOTION}*pow(N/{MOTION},4))',"
+        "minterpolate=fps=30:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none,"
+        f"trim=end_frame={4*MOTION+1},tpad=stop_mode=clone:stop=26")
+    ff('-f','rawvideo','-pix_fmt','rgb24','-s','540x1170','-r','30','-i','pipe:0',
+       '-vf',vf,'-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709',
+       '-c:v','libx264','-crf','16','-threads','3','-movflags','+faststart',dest,data=pixels)
+    if transitions:
+        transition_sheet(dest,transitions)
+
+
+def transition_sheet(preview, dest):
+    # Compare each pose with a decoded, synthesized frame on its way to the next pose.
+    ticks=[3*i+round(MOTION*(i/MOTION)**4) for i in range(MOTION+1)]
+    raw=ff('-i',preview,'-vf','scale=180:390:flags=area','-frames:v',str(ticks[-1]+1),
+           '-pix_fmt','rgb24','-f','rawvideo','-')
+    frames=np.frombuffer(raw,dtype='uint8').reshape(len(raw)//(180*390*3),390,180,3)
+    need(len(frames)==ticks[-1]+1,'Incomplete wake preview')
+    canvas=Image.new('RGB',(7*186,4*418),(20,23,27))
+    pen=ImageDraw.Draw(canvas)
+    for i,t in enumerate(ticks):
+        k=KEY-MOTION+i
+        x,y=186*(i%7)+3,836*(i//7)
+        pen.text((x,y+5),f'frame {k}',fill='white')
+        canvas.paste(Image.fromarray(frames[t]),(x,y+22))
+        if i<MOTION:
+            mid=(t+ticks[i+1])//2
+            pen.text((x,y+423),f'{k} -> {k+1}   simulated',fill=(255,198,90))
+            canvas.paste(Image.fromarray(frames[mid]),(x,y+440))
+    canvas.save(dest,quality=92)
+
+
 def continuity(frames):
     """Describe decoded motion for review. These observations never gate export."""
     first=KEY-MOTION
@@ -232,7 +270,7 @@ def continuity(frames):
                 wallpaper_hint=hint)
 
 
-def validate(path, work, preview=None, board=None):
+def validate(path, work, *, board=None):
     mov,still,pl = unpack(path,work,strict=True)
     need(pl and still and plistlib.loads(pl.read_bytes())==PACKINFO, "PVT metadata.plist missing/invalid")
     uid = still_id(still,strict=True)
@@ -281,13 +319,6 @@ def validate(path, work, preview=None, board=None):
             break
     if board:
         sheet(frames,board,first,KEY)
-    if preview:
-        # Illustrative center crop at a readable speed. Never encode guides or UI into the Live Photo.
-        vf=(f"trim=start_frame={first}:end_frame={KEY+1},crop=886:1920:96:0,"
-            f"scale=540:1170:flags=lanczos,setsar=1,setpts=(PTS-STARTPTS)*{48/MOTION:.7f},"
-            "fps=30,tpad=stop_mode=clone:stop_duration=0.9,format=yuv420p")
-        ff('-i',mov,'-map','0:v:0','-an','-vf',vf,'-c:v','libx264','-crf','16',
-           '-threads','3','-movflags','+faststart',preview)
     info.update(status="file checks passed, iPhone wake untested",poster=KEY,
                 cover_size=[SW,SH],cover_mae=mean,cover_error_p98=p98,first=first)
     return info

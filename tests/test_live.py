@@ -29,6 +29,16 @@ def cli(*args):
     return subprocess.run([sys.executable, SCRIPTS/'live.py', *args], capture_output=True, text=True)
 
 
+def preview_and_package(*args):
+    preview = cli('animate', *args)
+    if preview.returncode:
+        raise AssertionError(preview.stderr)
+    draft = json.loads(preview.stdout)
+    if draft['status'] != 'WAIT_FOR_MOTION_APPROVAL':
+        raise AssertionError('Default animate must stop after the motion preview')
+    return cli('animate', *args, '--confirmed-motion', draft['motion_sha256'])
+
+
 class ContinuityTests(unittest.TestCase):
     def test_review_sheet_keeps_every_pose_including_both_steps_before_landing(self):
         frames = np.zeros((60,480,270,3), dtype=np.uint8)
@@ -188,8 +198,8 @@ class PackageTests(unittest.TestCase):
         cover = cls.root/'Cover.png'
         plan = json.loads(cli('cover', poses/'013.png', '--out', cover).stdout)
         cls.approved = plan['cover_sha256']
-        result = cli('animate', cover, '--confirmed', plan['cover_sha256'],
-                     '--poses', poses, '--out', cls.root/'Sample')
+        result = preview_and_package(cover, '--confirmed', plan['cover_sha256'],
+                                     '--poses', poses, '--out', cls.root/'Sample')
         if result.returncode:
             raise AssertionError(result.stderr)
         cls.report = json.loads(result.stdout)
@@ -204,6 +214,49 @@ class PackageTests(unittest.TestCase):
                          '--poses', poses, '--out', poses/'Wrong')
             self.assertIn('Motion end differs', result.stderr)
             self.assertFalse((poses/'Wrong.zip').exists())
+
+    def test_wake_preview_interpolates_then_holds_cover_before_packaging(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            poses = root/'poses'
+            shutil.copytree(self.root/'frames', poses)
+            # An acceptable near match must still land on the approved PNG.
+            Image.new('RGB', (90,160), (164,80,90)).save(poses/'013.png')
+            args = ('animate', self.root/'Cover.png', '--confirmed', self.approved,
+                    '--poses', poses, '--out', root/'Try')
+            draft = cli(*args)
+            self.assertEqual(draft.returncode, 0, draft.stderr)
+            result = json.loads(draft.stdout)
+            self.assertEqual(result['status'], 'WAIT_FOR_MOTION_APPROVAL')
+            self.assertTrue((root/'Try-draft.mp4').is_file())
+            self.assertTrue(Path(result['board']).is_file())
+            self.assertTrue(Path(result['transitions']).is_file())
+            self.assertFalse(list(root.glob('*.zip')))
+            self.assertFalse(list(root.glob('*.pvt')))
+            self.assertFalse(list(root.glob('*-checks.json')))
+            stream, = pair.probe(result['preview'])['streams']
+            self.assertEqual((stream['width'], stream['height'], stream['avg_frame_rate']), (540,1170,'30/1'))
+            buf = pair.ff('-i',result['preview'],'-vf','crop=2:2','-pix_fmt','rgb24','-f','rawvideo','-')
+            red = np.frombuffer(buf, dtype='uint8')[::12]
+            self.assertEqual(len(red), 79)
+            self.assertAlmostEqual(int(red[0]), 16, delta=4)
+            self.assertGreater(len(set(red)), 30)
+            self.assertGreater(int(red[26]), 94+10)
+            self.assertTrue(np.all(abs(red[52:].astype(int)-172)<=4))
+            self.assertEqual((self.root/'Sample-draft.mp4').read_bytes(), (self.root/'Sample-preview.mp4').read_bytes())
+
+            video = Path(result['preview'])
+            original = video.read_bytes()
+            video.write_bytes(b'wrong video')
+            swapped = cli(*args, '--confirmed-motion', result['motion_sha256'])
+            self.assertNotEqual(swapped.returncode, 0)
+            self.assertFalse((root/'Try.zip').exists())
+            video.write_bytes(original)
+            Image.new('RGB', (90,160), (0,0,0)).save(poses/'007.png')
+            changed = cli(*args, '--confirmed-motion', result['motion_sha256'])
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn('motion', changed.stderr.lower())
+            self.assertFalse((root/'Try.zip').exists())
 
     def test_video_uses_actual_frames_in_the_requested_interval(self):
         # 60 fps followed by 12 fps. The last frame before 1.62 s is 95/60.
@@ -271,8 +324,8 @@ class PackageTests(unittest.TestCase):
             for i in range(14):
                 color = (172,80,90) if i==13 else (20,80,90)
                 Image.new('RGB', (90,160), color).save(poses/f'{i:03}.png')
-            result = cli('animate', self.root/'Cover.png', '--confirmed', self.approved,
-                         '--poses', poses, '--out', poses/'Late')
+            result = preview_and_package(self.root/'Cover.png', '--confirmed', self.approved,
+                                         '--poses', poses, '--out', poses/'Late')
             self.assertEqual(result.returncode, 0, result.stderr)
             hint = json.loads(result.stdout).get('wallpaper_hint')
             self.assertTrue(hint)
@@ -290,8 +343,8 @@ class PackageTests(unittest.TestCase):
             for i in range(14):
                 color = (255,255,255) if i==9 else (172,80,90)
                 Image.new('RGB', (90,160), color).save(poses/f'{i:03}.png')
-            result = cli('animate', self.root/'Cover.png', '--confirmed', self.approved,
-                         '--poses', poses, '--out', poses/'Flash')
+            result = preview_and_package(self.root/'Cover.png', '--confirmed', self.approved,
+                                         '--poses', poses, '--out', poses/'Flash')
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads((poses/'Flash-checks.json').read_text())
             again = cli('check', poses/'Flash.zip')
