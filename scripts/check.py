@@ -5,6 +5,7 @@ from PIL import Image, ImageDraw, ImageOps
 import numpy as np
 import plistlib
 import struct
+import sys
 import tempfile
 import uuid
 import zipfile
@@ -78,8 +79,9 @@ def still_id(path, strict=False):
     ex = Image.Exif()
     ex.load(entry[4:])
     note = ex.get_ifd(0x8769).get(0x927c,b'')
+    # Tag 17 ends at byte 68. Older covers may pad the MakerNote after it.
     need(isinstance(note,bytes) and note.startswith(b'Apple iOS\0\0\1MM'+h(1,17,2)+u(37,32,0))
-         and note[68:]==b'\0', "Apple MakerNote tag 17 missing")
+         and note[68:69]==b'\0', "Unrecognized Apple MakerNote tag 17 layout")
     uid = note[32:68].decode('ascii')
     if strict:
         # Pillow returns bytes for both BYTE and UNDEFINED. Check the encoded types too.
@@ -126,7 +128,7 @@ def heic_rgb(path, tmp):
         dst = tmp/'decoded.png'
         if shutil.which('heif-convert'):
             run(['heif-convert',path,dst])
-        elif shutil.which('magick') or shutil.which('convert'):
+        elif shutil.which('magick') or (sys.platform!='win32' and shutil.which('convert')):
             run([shutil.which('magick') or 'convert',path,dst])
         else:
             raise
@@ -166,15 +168,17 @@ def wake_preview(sequence, dest, transitions=None):
     """Simulate one wake. The interpolated pictures never enter the paired MOV."""
     # A 30 fps preview with a gradual ease into the still, averaging 8x slow motion.
     # Two extra poses give minterpolate lookahead at the end of the window.
+    # Cap the output too: older FFmpeg can duplicate the last frame after tpad.
+    landing,hold=4*MOTION,27
     pixels=b''.join(ImageOps.fit(im,(540,1170),method=Image.Resampling.LANCZOS).tobytes()
                     for im in sequence)
     vf=("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,tpad=stop_mode=clone:stop=2,"
         f"settb=1/30,setpts='3*N+round({MOTION}*pow(N/{MOTION},4))',"
         "minterpolate=fps=30:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none,"
-        f"trim=end_frame={4*MOTION+1},tpad=stop_mode=clone:stop=26")
+        f"trim=end_frame={landing+1},tpad=stop_mode=clone:stop={hold-1}")
     ff('-f','rawvideo','-pix_fmt','rgb24','-s','540x1170','-r','30','-i','pipe:0',
        '-vf',vf,'-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709',
-       '-c:v','libx264','-crf','16','-threads','3','-movflags','+faststart',dest,data=pixels)
+       '-frames:v',str(landing+hold),'-c:v','libx264','-crf','16','-threads','3','-movflags','+faststart',dest,data=pixels)
     if transitions:
         transition_sheet(dest,transitions)
 

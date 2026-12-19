@@ -2,7 +2,28 @@
 
 在作品工作目录运行，`S` 指向技能根目录，`L="$S/scripts/live.py"`。需要 Python 3.10+、Pillow、NumPy、FFmpeg 和 ffprobe。使用带 libx265、libx264、AAC 及 `minterpolate` 滤镜的 FFmpeg（推荐 7.1）。FFmpeg 无法解码 HEIC 时可用 heif-convert，成品检查也支持 ImageMagick。每个版本用新文件名。
 
-## 确认前只运行 cover
+准备生成新实况时，先运行 `python3 "$L" preflight`，并确认能读取本次用到的原件。预检会启动 ffprobe、核对 FFmpeg 编码器和补帧滤镜，并用临时空白图测试 HEIC 编解码。返回 `READY` 后仍需实际读取用户素材。只查看旧作或诊断时可直接运行相应命令。
+
+## 恢复已有壁纸
+
+优先沿用已确认的原始 PNG 和创作工程。若只剩作品 ZIP 或解压后的完整 `.pvt` 目录，用 `restore` 恢复到新目录。以下两种用法任选其一。
+
+```bash
+python3 "$L" restore Live-v1.zip --out Recovered
+python3 "$L" restore Live-v1.pvt --out Recovered --preview
+```
+
+- `restore` 核对配对标识和时间轴，从 HEIC 解码出 `Recovered/Cover.png`，按播放顺序把 MOV 第 17–30 帧存为 `Recovered/frames/000.png` 到 `013.png`。不要把整段 MOV 当普通视频重新抽样。恢复结果来自已编码的成品，无法还原原始无损稿、图层或脚本。重新封装时有损编码可能带来微小像素差异。
+- 只回看时加 `--preview`，直接用成品的 14 帧模拟。检查原帧、`wake-transitions.jpg` 和 `wake.mp4` 后只交付模拟 MP4。不会封装新实况。
+- 只改动作时，把 `Recovered/frames` 复制为 `EditedFrames`，在副本上修改。用户明确沿用该封面后，取返回的 `cover_sha256` 作为 `OK`，用下方 `animate` 流程预览新动作。改过封面则重新展示确认，并对齐最后一个姿态。
+
+```bash
+python3 "$L" animate Recovered/Cover.png --confirmed "$OK" --poses EditedFrames --out Live-v2
+```
+
+`RESTORED` 表示素材已取回，不能代替正式 V2 验收或用户确认。旧作时间轴不匹配时，先用 [`inspect`](checks.md) 查看定格位置，不要硬套第 17–30 帧。
+
+## 准备定格封面
 
 先准备静态图或选定原视频片段。以下命令二选一。
 
@@ -13,7 +34,7 @@ python3 "$L" cover input.mp4 --start 0.2 --end 1.8 --out Cover.png
 
 - 图片按 9∶16 填满画面，不额外放大预留边缘。`--focus X Y` 指定横向、纵向多余部分的裁切位置，0 靠左或靠上，1 靠右或靠下，默认均为 0.5。检查 `upscaled` 和实际画质。
 - 视频默认选择末尾约 2 秒。时间以秒计，包含起点，不含终点。按实际显示时间选取 14 个不同帧位，封面取区间内最后一帧。用户指定倒序时才使用 `--reverse`，封面改取最早一帧。先将 HDR 源映射为 SDR 并检查色彩。
-- 状态为 `WAIT_FOR_COVER_APPROVAL` 时只展示 `Cover.png`，保留 `Cover.plan.json` 和这次返回的 `cover_sha256`。结束本轮，等待明确回复。不要提前制作动态素材。
+- 保留 `Cover.png`、`Cover.plan.json` 和这次返回的 `cover_sha256`。收到 `WAIT_FOR_COVER_APPROVAL` 时，若用户已明确指定原样采用该画面且处理未改变构图或内容，可沿用选择。否则只展示封面，结束本轮等待明确回复。
 
 ## 确认封面后运行 animate，先生成唤醒模拟
 

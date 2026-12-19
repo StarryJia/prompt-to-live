@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 import numpy as np
@@ -14,6 +15,7 @@ from PIL import Image
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 import check
+import live
 import pair
 
 
@@ -37,6 +39,36 @@ def preview_and_package(*args):
     if draft['status'] != 'WAIT_FOR_MOTION_APPROVAL':
         raise AssertionError('Default animate must stop after the motion preview')
     return cli('animate', *args, '--confirmed-motion', draft['motion_sha256'])
+
+
+class PreflightTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
+    def test_ready(self):
+        result = cli('preflight')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'READY')
+
+    def test_missing_tool_names_the_program(self):
+        with patch.dict('os.environ', PATH=''):
+            result = cli('preflight')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stderr, 'ffmpeg|ffprobe')
+
+    def test_requires_exact_encoder_and_filter_names(self):
+        encoders = b' V..... libx264\n V..... libx265\n A..... aac\n'
+        with patch('shutil.which', return_value='found'), patch('live.run'):
+            with patch('live.ff', return_value=encoders.replace(b'libx264', b'libx264rgb libx264')):
+                with self.assertRaisesRegex(ValueError, 'libx264'):
+                    live.preflight()
+            with patch('live.ff', side_effect=[encoders, b' ... fps V->V']):
+                with self.assertRaisesRegex(ValueError, 'minterpolate'):
+                    live.preflight()
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
+    def test_unreadable_heic_blocks_production(self):
+        with patch('live.heic_rgb', side_effect=ValueError('no decoder')):
+            with self.assertRaisesRegex(ValueError, 'HEIC'):
+                live.preflight()
 
 
 class ContinuityTests(unittest.TestCase):
@@ -182,6 +214,71 @@ class ReportTests(unittest.TestCase):
                 self.assertNotIn(private, body)
             self.assertNotEqual(cli('report', path, '--photos', 'no', '--out', out).returncode, 0)
             self.assertEqual(out.read_text(encoding='utf-8'), body)
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
+class RestoreTests(unittest.TestCase):
+    def test_restore_uses_heic_and_exact_motion_window_without_repackaging(self):
+        source = SCRIPTS.parent/'assets'/'NabooV2-Afterglow.zip'
+        original = source.read_bytes()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root/'Recovered'
+            result = cli('restore', source, '--out', out, '--preview')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(result.stdout)
+            mov, still, _ = check.unpack(source, root)
+            with Image.open(data['cover']) as cover:
+                self.assertTrue(cover.tobytes()==check.heic_rgb(still, root).tobytes())
+            self.assertEqual(data['cover_sha256'], hashlib.sha256((out/'Cover.png').read_bytes()).hexdigest())
+            paths = sorted(Path(data['poses']).glob('*.png'))
+            self.assertEqual(len(paths), 14)
+            rgb = pair.ff('-i', mov, '-map', '0:v:0', '-vf', r'select=between(n\,17\,30)',
+                          '-fps_mode', 'passthrough', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-')
+            size = 1080*1920*3
+            for i, path in enumerate(paths):
+                with Image.open(path) as frame:
+                    self.assertTrue(frame.tobytes()==rgb[i*size:(i+1)*size], path.name)
+            self.assertEqual(pair.probe(data['preview'])['streams'][0]['width'], 540)
+            self.assertTrue(Path(data['transitions']).is_file())
+            self.assertFalse(list(out.rglob('*.zip')))
+            self.assertNotEqual(cli('restore', source, '--out', out).returncode, 0)
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_restore_older_matching_timeline_without_relaxing_strict_check(self):
+        source = SCRIPTS.parent/'assets'/'Dawn-Ridgeflow-HD.zip'
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)/'Old'
+            result = cli('restore', source, '--out', out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(list((out/'frames').glob('*.png'))), 14)
+            self.assertFalse(list(out.glob('*.mp4')))
+            self.assertNotEqual(cli('check', source).returncode, 0)
+            data = json.loads(result.stdout)
+            draft = cli('animate', data['cover'], '--confirmed', data['cover_sha256'],
+                        '--poses', data['poses'], '--out', Path(td)/'Next')
+            self.assertEqual(draft.returncode, 0, draft.stderr)
+            self.assertEqual(json.loads(draft.stdout)['status'], 'WAIT_FOR_MOTION_APPROVAL')
+            self.assertFalse((Path(td)/'Next.zip').exists())
+
+    def test_restore_requires_matching_pair_and_still_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pvt = root/'Mixed.pvt'
+            pvt.mkdir()
+            mov, still, plist = check.unpack(SCRIPTS.parent/'assets'/'NabooV2-Afterglow.zip', root)
+            shutil.copyfile(mov, pvt/'Mixed.MOV')
+            shutil.copyfile(plist, pvt/'metadata.plist')
+            uid = check.still_id(still).encode()
+            (pvt/'Mixed.HEIC').write_bytes(still.read_bytes().replace(uid,b'0'*len(uid)))
+            result = cli('restore', pvt, '--out', root/'New')
+            self.assertIn('identifiers differ', result.stderr)
+            self.assertFalse((root/'New').exists())
+            shutil.copyfile(still, pvt/'Mixed.HEIC')
+            (pvt/'Mixed.MOV').write_bytes(mov.read_bytes().replace(pair.TIME_KEY, b'x'*len(pair.TIME_KEY)))
+            result = cli('restore', pvt, '--out', root/'New')
+            self.assertIn('timeline', result.stderr)
+            self.assertFalse((root/'New').exists())
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')

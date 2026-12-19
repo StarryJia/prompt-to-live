@@ -14,8 +14,9 @@ import zipfile
 
 import numpy as np
 from PIL import Image, ImageOps, ImageCms
-from pair import W,H,SW,SH,KEY,COUNT,MOTION,probe,ff,run,create
-from check import CheckFailure, validate, inspect, need, compare, sheet, continuity, wake_preview
+from pair import W,H,SW,SH,KEY,COUNT,MOTION,FPS,STEP,SCALE,TIME_KEY,probe,ff,run,create,make_heic
+from check import (CheckFailure, validate, inspect, need, compare, sheet, continuity, wake_preview,
+                   unpack, still_id, mov_summary, heic_rgb)
 
 RESAMPLE=Image.Resampling.LANCZOS
 MOVIES={'.mov','.mp4','.m4v','.mkv','.webm','.gif','.avi'}
@@ -86,14 +87,18 @@ def video_indices(path,start,end,reverse):
     return indices[::-1] if reverse else indices
 
 
+def extract_frames(path,indices,folder):
+    select='+'.join(f'eq(n\\,{i})' for i in indices)
+    ff('-i',path,'-map','0:V:0','-vf','select='+select,'-fps_mode','passthrough',
+       '-frames:v',str(len(indices)),'-pix_fmt','rgb24','-c:v','png','-start_number','0',folder/'%03d.png')
+    paths=sorted(folder.glob('*.png'))
+    need(len(paths)==len(indices),'Missing selected video frames')
+    return paths
+
+
 def video_frames(path,indices):
-    # Decode once in display order. Reorder only the selected frames for reverse playback.
     with tempfile.TemporaryDirectory() as td:
-        select='+'.join(f'eq(n\\,{i})' for i in indices)
-        ff('-i',path,'-map','0:V:0','-vf','select='+select,'-fps_mode','passthrough',
-           '-frames:v',str(len(indices)),'-pix_fmt','rgb24','-c:v','png',Path(td)/'%02d.png')
-        paths=sorted(Path(td).glob('*.png'))
-        need(len(paths)==len(indices),'Missing selected video frames')
+        paths=extract_frames(path,indices,Path(td))
         if indices[0]>indices[-1]:
             paths.reverse()
         for png in paths:
@@ -105,6 +110,36 @@ def unique(paths):
     for path in paths:
         need(not path.exists(), f"Choose a new output name, {path.name} already exists")
         path.parent.mkdir(parents=True,exist_ok=True)
+
+
+def restore(a):
+    """Recover editable inputs from an existing wallpaper without re-encoding it."""
+    out=a.out
+    need(a.path.is_dir() or a.path.suffix.lower()=='.zip','Supply a wallpaper ZIP or .pvt directory')
+    need(a.path.resolve() not in out.resolve().parents,'Restore outside the original package')
+    unique([out])
+    with tempfile.TemporaryDirectory(dir=out.parent) as td:
+        tmp=Path(td)
+        mov,still,_=unpack(a.path,tmp,strict=a.path.is_dir())
+        info,streams,packets,raw=mov_summary(mov)
+        need(still_id(still)==info['id'],'HEIC and MOV identifiers differ')
+        # Older exports can store B-frames out of presentation order.
+        v=streams[0]
+        need((v.get('width'),v.get('height'),v.get('time_base'))==(W,H,f'1/{SCALE}') and
+             sorted(p['pts'] for p in packets[0])==list(range(0,COUNT*STEP,STEP)) and
+             TIME_KEY in raw and [t['time_s'] for t in info['tracks'] if 'time_s' in t]==[KEY/FPS],
+             'Different wallpaper timeline. Use inspect to locate the original still and motion.')
+        work=tmp/'restored'
+        (work/'frames').mkdir(parents=True)
+        heic_rgb(still,tmp).save(work/'Cover.png',compress_level=3)
+        paths=extract_frames(mov,range(KEY-MOTION,KEY+1),work/'frames')
+        result=dict(status='RESTORED',cover=str(out/'Cover.png'),cover_sha256=digest(work/'Cover.png'),
+                    poses=str(out/'frames'),first=KEY-MOTION,poster=KEY)
+        if a.preview:
+            wake_preview([rgb(p) for p in paths],work/'wake.mp4',work/'wake-transitions.jpg')
+            result.update(preview=str(out/'wake.mp4'),transitions=str(out/'wake-transitions.jpg'))
+        work.rename(out)
+        return result
 
 
 def prepare(a):
@@ -261,10 +296,36 @@ def report(a):
     return dict(report=str(a.out),status=status,zip_sha256=data['zip_sha256'])
 
 
+def preflight():
+    for tool in ('ffmpeg','ffprobe'):
+        need(shutil.which(tool),f'{tool} not found on PATH')
+    run(['ffprobe','-version'])
+    for kind,required in [('encoders',('libx264','libx265','aac')),('filters',('minterpolate',))]:
+        lines=ff('-'+kind).decode(errors='replace').splitlines()
+        names={row[1] for row in map(str.split,lines) if len(row)>1}
+        missing=[name for name in required if name not in names]
+        need(not missing,f"Missing FFmpeg {kind}: {', '.join(missing)}")
+    # A build with HEVC support may still be unable to read HEIC containers.
+    with tempfile.TemporaryDirectory() as td:
+        tmp=Path(td)
+        still=tmp/'test.heic'
+        still.write_bytes(make_heic(Image.new('RGB',(SW,SH)),'00000000-0000-4000-8000-000000000000',tmp))
+        try:
+            heic_rgb(still,tmp)
+        except (OSError,ValueError) as exc:
+            raise ValueError('Cannot decode HEIC. Check FFmpeg, heif-convert or ImageMagick.') from exc
+    return dict(status='READY')
+
+
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
     modes=cli.add_subparsers(dest='task',required=True)
-    c=modes.add_parser('cover',help='Static PNG only. Show it and wait for explicit approval.')
+    modes.add_parser('preflight',help='Check ffprobe and the FFmpeg encoders and filters needed for production.')
+    restore_cmd=modes.add_parser('restore',help='Recover the cover and 14 motion frames of a previous wallpaper.')
+    restore_cmd.add_argument('path',type=Path,help='Original ZIP or .pvt directory')
+    restore_cmd.add_argument('--out',required=True,type=Path,help='New working directory')
+    restore_cmd.add_argument('--preview',action='store_true',help='Also simulate the original wake effect')
+    c=modes.add_parser('cover',help='Prepare the static PNG. Confirm the selected version before animation.')
     c.add_argument('source',type=Path)
     c.add_argument('--kind',choices=['auto','video','image'],default='auto')
     c.add_argument('--out',type=Path,required=True)
@@ -297,7 +358,11 @@ def main():
     r.add_argument('--note',help='Public reproduction steps, symptom or comparison, without personal information')
     modes.add_parser('inspect',help='Read timing of an external short MOV or matching PVT layout').add_argument('path',type=Path)
     a=cli.parse_args()
-    if a.task=='cover':
+    if a.task=='preflight':
+        result=preflight()
+    elif a.task=='restore':
+        result=restore(a)
+    elif a.task=='cover':
         result=prepare(a)
     elif a.task=='animate':
         result=animate(a)
