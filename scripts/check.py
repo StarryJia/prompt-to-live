@@ -13,9 +13,13 @@ from pair import (KEY, COUNT, MOTION, FPS, SCALE, STEP, W, H, SW, SH, PACKINFO, 
                   INFO_KEY, TIME_KEY, TRANSFORM, boxes, sub, exif_payload, mebx_data, ff, run, probe, u, h)
 
 
+class CheckFailure(ValueError):
+    """A check with a controlled message, safe to include in a diagnostic report."""
+
+
 def need(test, msg):
     if not test:
-        raise ValueError(msg)
+        raise CheckFailure(msg)
 
 
 def unpack(path, tmp, strict=False):
@@ -139,21 +143,22 @@ def compare(cover, frame):
 
 
 def sheet(frames, dest, first, end):
-    # Top row: whole portrait with the central 19.5:9 bounds. Bottom row: approximate lock screen.
-    canvas = Image.new("RGB",(5*276,2*512),(20,23,27))
+    # Show all 14 poses twice, first at full width and then as narrow lock screens.
+    canvas = Image.new("RGB",(7*276,4*512),(20,23,27))
     pen = ImageDraw.Draw(canvas)
-    for i,k in enumerate(np.linspace(first,end,5).round().astype(int)):
-        x = 276*i+3
+    for i,k in enumerate(range(first,end+1)):
+        x,y = 276*(i%7)+3,512*(i//7)+24
         im = Image.fromarray(frames[k])
-        canvas.paste(im,(x,24))
-        pen.text((x,5),f'frame {k}',fill='white')
+        canvas.paste(im,(x,y))
+        pen.text((x,y-19),f'frame {k}',fill='white')
         for edge in [x+24,x+245]:
-            pen.line((edge,24,edge,503),fill=(255,198,90),width=1)
+            pen.line((edge,y,edge,y+479),fill=(255,198,90),width=1)
+        y += 2*512
         crop = im.crop((24,0,246,480))
-        canvas.paste(crop,(x+24,536))
-        pen.text((x+24,517),'19.5:9   inspect clock + controls',fill=(217,226,241))
+        canvas.paste(crop,(x+24,y))
+        pen.text((x+24,y-19),f'frame {k}   19.5:9',fill=(217,226,241))
         for top,bottom in [(0,144),(427,479)]:
-            pen.rectangle((x+25,536+top,x+244,536+bottom),outline=(255,198,90))
+            pen.rectangle((x+25,y+top,x+244,y+bottom),outline=(255,198,90))
     canvas.save(dest,quality=92)
 
 
@@ -173,8 +178,21 @@ def continuity(frames):
         flags.append('Inspect movement during the opening or ending hold')
     if active.max()>max(1.2,3.5*typical):
         flags.append(f'Check for an abrupt cut or exposure change at frames {peak-1}-{peak}')
-    if active[-1]>max(1.0,1.6*typical):
+    abrupt_stop=active[-1]>max(1.0,1.6*typical)
+    if abrupt_stop:
         flags.append(f'Inspect the stop into the cover at frames {KEY-1}-{KEY}')
+
+    # Heuristics for optional review. Only the device can confirm eligibility.
+    total=float(active.sum())
+    shares=active/total if total else active
+    tail=float(shares[-2:].sum())
+    hint=None
+    if tail>.5 and active[-2:].max()>1:
+        hint=f'最后两步占总帧差的 {tail:.1%}。'
+    elif peak==KEY and abrupt_stop:
+        hint=f'画面变化在定格帧（第 {KEY} 帧）达到峰值，最后一步变化较大。'
+    if hint:
+        hint+='如果相册能播放但锁屏无法开启 Live，可能与定格前变化过于集中有关。可将主动作稍微提前，保留封面复测。'
 
     # Compare whole-frame and regional brightness changes to this clip's own spread.
     y=frames[first:KEY+1] @ np.array([.2126,.7152,.0722],dtype=np.float32)
@@ -205,9 +223,13 @@ def continuity(frames):
         if first+t>peak and abs(amplitude-np.median(extra[t]))>max(1,np.median(jumps)):
             flags.append(f'Inspect local brightness reversal at frame {first+t} '
                          f'(row {r+1}, column {c+1}) after peak frame change at {peak}')
-    metrics=dict(peak_change_frame=peak,luma_steps=[round(float(v),2) for v in luma],
+    metrics=dict(peak_change_frame=peak if total else None,steps_after_peak=KEY-peak if total else None,
+                 peak_step_share=round(float(shares.max()),4),last_two_step_share=round(tail,4),
+                 last_three_step_share=round(float(shares[-3:].sum()),4),
+                 luma_steps=[round(float(v),2) for v in luma],
                  local_excursion=excursion)
-    return dict(motion_steps=[round(float(v),3) for v in active],continuity=metrics,review=flags)
+    return dict(motion_steps=[round(float(v),3) for v in active],continuity=metrics,review=flags,
+                wallpaper_hint=hint)
 
 
 def validate(path, work, preview=None, board=None):

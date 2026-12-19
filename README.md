@@ -54,4 +54,6 @@ https://github.com/StarryJia/prompt-to-live-photo
   <sub>操作示意图，点击放大。按钮位置可能随 iOS 版本变化。</sub>
 </p>
 
+如果相册能播放但锁屏无法开启 Live，请把原始壁纸 ZIP 发给 AI，说明机型、iOS 版本和具体提示，让它生成[诊断报告](references/checks.md#留存真机反馈与-issue-报告)。检查报告内容后，可将它附在 [GitHub Issue](https://github.com/StarryJia/prompt-to-live-photo/issues/new) 中。
+
 [导入与排障](references/checks.md) · [技能说明](SKILL.md) · [技术来源与许可](scripts/records.py)

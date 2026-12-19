@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import zipfile
 import numpy as np
 from PIL import Image, ImageOps, ImageCms
 from pair import W,H,SW,SH,KEY,COUNT,MOTION,probe,ff,run,create
-from check import validate, inspect, need, compare, sheet
+from check import CheckFailure, validate, inspect, need, compare, sheet
 
 RESAMPLE=Image.Resampling.LANCZOS
 MOVIES={'.mov','.mp4','.m4v','.mkv','.webm','.gif','.avi'}
@@ -184,11 +185,60 @@ def animate(a):
         preview=tmp/'preview.mp4'
         qc=tmp/'qa.jpg'
         result=validate(package,tmp,preview,qc)
-        result.update(approved_png_sha256=a.confirmed,landing_error=errors)
+        result.update(approved_png_sha256=a.confirmed,landing_error=errors,zip_sha256=digest(package))
         (tmp/'qc.json').write_text(json.dumps(result,indent=2)+'\n')
         for src,dst in zip([package,preview,qc,tmp/'qc.json'],outputs):
             shutil.move(src,dst)
         return dict(files=list(map(str,outputs)),**result)
+
+
+def report(a):
+    need(a.path.is_file() and a.path.suffix.lower()=='.zip','Supply the original wallpaper ZIP')
+    need(a.out.suffix.lower()=='.md','Use --out NAME-report.md')
+    unique([a.out])
+    data=dict(zip_sha256=digest(a.path),checker_sha256=digest(Path(__file__).with_name('check.py')),
+              feedback=dict(photos=a.photos,wallpaper=a.wallpaper,wake=a.wake))
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            info=validate(a.path,Path(td))
+    except CheckFailure as exc:
+        status='V2 文件校验未通过'
+        data['error']=str(exc)
+    except zipfile.BadZipFile:
+        status='ZIP 无法正常读取'
+        data['error']='BadZipFile'
+    except (ValueError,OSError,subprocess.SubprocessError,KeyError,StopIteration,struct.error) as exc:
+        # Decoder errors and raw metadata can contain local paths or user content.
+        status='校验未完成，请在本地用 check 查看错误'
+        data['error']=type(exc).__name__
+    else:
+        status='V2 文件校验通过'
+        for key in ('tracks','poster','cover_mae','cover_error_p98','motion_steps','continuity','review','wallpaper_hint'):
+            data[key]=info[key]
+
+    answers={'yes':'是','no':'否',None:'未反馈'}
+    lines=['# iPhone 实况锁屏诊断','',status+'。锁屏能否开启 Live 以真机测试为准。','','## 用户反馈','']
+    for label,value in [('机型',a.device),('iOS',a.ios),('相册可播放',answers[a.photos]),
+                        ('锁屏可开启 Live',answers[a.wallpaper]),('唤醒播放',answers[a.wake]),
+                        ('复现步骤、现象或对照结果',a.note)]:
+        lines.append(f"    {label} {' '.join(value.split()) if value else '未反馈'}")
+    lines.extend(['','## 排查线索',''])
+    if 'error' in data:
+        lines.append(f"复验停在 `{data['error']}`。请核对原包和检查环境。其他封装格式可能有不同的元数据布局。")
+    else:
+        motion=data['continuity']
+        peak=motion['peak_change_frame']
+        if peak is not None:
+            lines.append(f"帧差峰值在第 {peak} 帧，距定格还剩 {motion['steps_after_peak']} 步。")
+        lines.append(data['wallpaper_hint'] or
+                     f"最后两步占总帧差的 {motion['last_two_step_share']:.1%}，未触发末段变化提醒。"
+                     "若锁屏无法开启 Live，可在同一设备上用已知可用版本交叉测试。")
+        lines.append('技术数据中的 `review` 仅提示回看画面，无法据此判定锁屏故障原因。')
+    lines.extend(['','<details><summary>原始 ZIP 复验数据</summary>','','```json',
+                  json.dumps(data,ensure_ascii=False,indent=2),'```','','</details>',''])
+    with a.out.open('x',encoding='utf-8') as f:
+        f.write('\n'.join(lines))
+    return dict(report=str(a.out),status=status,zip_sha256=data['zip_sha256'])
 
 
 def main():
@@ -214,6 +264,15 @@ def main():
     m.add_argument('--draft',action='store_true',help='Only inspect motion after approval at low resolution')
     check=modes.add_parser('check',help='Strict check of a V2 ZIP or unpacked .pvt')
     check.add_argument('path',type=Path)
+    r=modes.add_parser('report',help='Recheck a ZIP and save device feedback as a local Markdown issue report')
+    r.add_argument('path',type=Path)
+    r.add_argument('--out',type=Path,required=True,metavar='NAME-report.md')
+    r.add_argument('--device',help='iPhone model')
+    r.add_argument('--ios',help='iOS version')
+    r.add_argument('--photos',choices=['yes','no'],help='Plays in Photos')
+    r.add_argument('--wallpaper',choices=['yes','no'],help='Live can be enabled on the Lock Screen')
+    r.add_argument('--wake',choices=['yes','no'],help='Plays on wake')
+    r.add_argument('--note',help='Public reproduction steps, symptom or comparison, without personal information')
     modes.add_parser('inspect',help='Read timing of an external short MOV or matching PVT layout').add_argument('path',type=Path)
     a=cli.parse_args()
     if a.task=='cover':
@@ -222,6 +281,8 @@ def main():
         result=animate(a)
     elif a.task=='inspect':
         result=inspect(a.path)
+    elif a.task=='report':
+        result=report(a)
     else:
         with tempfile.TemporaryDirectory() as td:
             result=validate(a.path,Path(td))

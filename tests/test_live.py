@@ -30,6 +30,61 @@ def cli(*args):
 
 
 class ContinuityTests(unittest.TestCase):
+    def test_review_sheet_keeps_every_pose_including_both_steps_before_landing(self):
+        frames = np.zeros((60,480,270,3), dtype=np.uint8)
+        for i in range(14):
+            frames[17+i] = 10+16*i
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/'check.jpg'
+            check.sheet(frames, path, 17, 30)
+            with Image.open(path) as sheet:
+                for i in range(14):
+                    x = (2*(i%7)+1)*sheet.width//14
+                    for row in (i//7, i//7+2):
+                        y = (2*row+1)*sheet.height//8
+                        self.assertAlmostEqual(sheet.getpixel((x,y))[0], 10+16*i, delta=2)
+
+    def test_late_impact_is_distinct_from_an_earlier_jump(self):
+        frames = np.zeros((60, 8, 5, 3), dtype=np.uint8)
+        frames[24:] = 10
+        frames[28:] = 20
+        frames[29:] = 50
+        frames[30:] = 100
+        result = check.continuity(frames)
+        self.assertTrue(result.get('wallpaper_hint'))
+        motion = result['continuity']
+        self.assertEqual(motion['peak_change_frame'], 30)
+        self.assertEqual(motion['steps_after_peak'], 0)
+        self.assertEqual(motion['peak_step_share'], .5)
+        self.assertEqual(motion['last_two_step_share'], .8)
+        self.assertEqual(motion['last_three_step_share'], .9)
+
+        frames[24:] = 100
+        earlier = check.continuity(frames)
+        self.assertTrue(earlier['review'])
+        self.assertIsNone(earlier['wallpaper_hint'])
+        self.assertEqual(earlier['continuity']['steps_after_peak'], 6)
+
+    def test_warn_for_a_concentrated_penultimate_step_or_a_sharp_final_peak(self):
+        frames = np.zeros((60, 8, 5, 3), dtype=np.uint8)
+        frames[29:] = 80
+        frames[30:] = 90
+        self.assertTrue(check.continuity(frames).get('wallpaper_hint'))
+        frames[:] = np.clip(np.arange(60)-17, 0, 13)[:, None, None, None]*5
+        self.assertIsNone(check.continuity(frames)['wallpaper_hint'])
+        frames[30:] += 10
+        self.assertTrue(check.continuity(frames)['wallpaper_hint'])
+
+    def test_static_and_nearly_static_frames_do_not_suggest_a_late_impact(self):
+        frames = np.zeros((60, 8, 5, 3), dtype=np.uint8)
+        result = check.continuity(frames)
+        self.assertIn('wallpaper_hint', result)
+        self.assertIsNone(result['wallpaper_hint'])
+        self.assertIsNone(result['continuity']['steps_after_peak'])
+        self.assertEqual(result['continuity']['last_two_step_share'], 0)
+        frames[30:, 0, 0] = 1
+        self.assertIsNone(check.continuity(frames)['wallpaper_hint'])
+
     def test_even_fade_and_local_reversal_with_constant_global_brightness(self):
         frames = np.full((60, 8, 5, 3), 120, dtype=np.uint8)
         frames += np.clip(np.arange(60)-17, 0, 13).astype('uint8')[:, None, None, None]
@@ -85,6 +140,38 @@ class ApprovalTests(unittest.TestCase):
             self.assertIn('video', cli(*args, '--source', source).stderr)
             self.assertIn('14', cli(*args, '--poses', root).stderr)
             self.assertFalse(list(root.glob('job*')))
+
+
+class ReportTests(unittest.TestCase):
+    def test_unreadable_zip_records_failure_without_claiming_a_device_result(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/'incomplete.zip'
+            path.write_bytes(b'broken')
+            out = Path(td)/'zip-report.md'
+            result = cli('report', path, '--out', out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(out.read_text(encoding='utf-8').split('```json')[1].split('```')[0])
+            self.assertEqual(data['error'], 'BadZipFile')
+            self.assertIsNone(data['feedback']['wallpaper'])
+            self.assertNotIn('continuity', data)
+
+    def test_failed_check_still_creates_a_shareable_report_without_exposing_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/'private-project.zip'
+            out = Path(td)/'failed-report.md'
+            with zipfile.ZipFile(path, 'x') as z:
+                z.writestr('secret.jpg', b'private image')
+            self.assertNotEqual(cli('check', path).returncode, 0)
+            result = cli('report', path, '--out', out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            body = out.read_text(encoding='utf-8')
+            self.assertIn('Expected one small .pvt', body)
+            self.assertIn('未反馈', body)
+            self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), body)
+            for private in (td, path.name, 'secret.jpg', 'private image'):
+                self.assertNotIn(private, body)
+            self.assertNotEqual(cli('report', path, '--photos', 'no', '--out', out).returncode, 0)
+            self.assertEqual(out.read_text(encoding='utf-8'), body)
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
@@ -158,6 +245,44 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(len(rgb), 60*12)
             for frame,red in enumerate(rgb[::12]):
                 self.assertAlmostEqual(red, 16+12*min(13,max(0,frame-17)), delta=4)
+
+    def test_reports_separate_device_feedback_from_file_checks(self):
+        for answer in ('yes', 'no'):
+            out = self.root/f'{answer}-report.md'
+            result = cli('report', self.path, '--out', out, '--device', 'iPhone 15', '--ios', '18.5',
+                         '--photos', 'yes', '--wallpaper', answer, '--note', 'Same device')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            body = out.read_text(encoding='utf-8')
+            self.assertIn('iPhone 15', body)
+            self.assertIn('18.5', body)
+            self.assertIn('Same device', body)
+            data = json.loads(body.split('```json')[1].split('```')[0])
+            self.assertEqual(data['feedback'], dict(photos='yes',wallpaper=answer,wake=None))
+            self.assertEqual(data['continuity'], self.report['continuity'])
+            self.assertIn('文件校验通过', body)
+            self.assertIn('未触发', body)
+            self.assertNotIn(self.report['id'], body)
+            self.assertIn(self.report['zip_sha256'], body)
+            self.assertEqual(self.report['zip_sha256'], hashlib.sha256(self.path.read_bytes()).hexdigest())
+
+    def test_late_impact_still_exports_and_can_be_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            poses = Path(td)
+            for i in range(14):
+                color = (172,80,90) if i==13 else (20,80,90)
+                Image.new('RGB', (90,160), color).save(poses/f'{i:03}.png')
+            result = cli('animate', self.root/'Cover.png', '--confirmed', self.approved,
+                         '--poses', poses, '--out', poses/'Late')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            hint = json.loads(result.stdout).get('wallpaper_hint')
+            self.assertTrue(hint)
+            again = cli('check', poses/'Late.zip')
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(json.loads(again.stdout)['wallpaper_hint'], hint)
+            out = poses/'Late-report.md'
+            report = cli('report', poses/'Late.zip', '--out', out, '--photos', 'yes', '--wallpaper', 'no')
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertIn(hint, out.read_text(encoding='utf-8'))
 
     def test_intentional_pause_and_flash_still_export_and_recheck(self):
         with tempfile.TemporaryDirectory() as td:
