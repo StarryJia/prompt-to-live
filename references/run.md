@@ -1,12 +1,12 @@
-# 制作命令
+# 锁屏壁纸制作命令
 
 在作品工作目录运行，`S` 指向技能根目录，`L="$S/scripts/live.py"`。需要 Python 3.10+、Pillow、NumPy、FFmpeg 和 ffprobe。使用带 libx265、libx264、AAC 及 `minterpolate` 滤镜的 FFmpeg（推荐 7.1）。FFmpeg 无法解码 HEIC 时可用 heif-convert，成品检查也支持 ImageMagick。每个版本用新文件名。
 
-准备生成新实况时，先运行 `python3 "$L" preflight`，并确认能读取本次用到的原件。预检会启动 ffprobe、核对 FFmpeg 编码器和补帧滤镜，并用临时空白图测试 HEIC 编解码。返回 `READY` 后仍需实际读取用户素材。只查看旧作或诊断时可直接运行相应命令。
+新作用途不明时先问，等待选择。普通 Live 图请按[普通实况流程](photo.md)制作。锁屏先运行 `python3 "$L" preflight --mode wallpaper`，并确认能读取本次用到的原件。预检会启动 ffprobe、核对 FFmpeg 编码器和补帧滤镜，并用临时空白图测试 HEIC 编解码。返回 `READY` 后仍需实际读取用户素材。只查看旧作或诊断时可直接运行相应命令。
 
 ## 恢复已有壁纸
 
-优先沿用已确认的原始 PNG 和创作工程。若只剩作品 ZIP 或解压后的完整 `.pvt` 目录，用 `restore` 恢复到新目录。以下两种用法任选其一。
+优先沿用已确认的原始 PNG 和创作工程。若只剩作品 ZIP 或解压后的完整 `.pvt` 目录，用 `restore` 恢复到新目录。它会返回 `mode`。若为 `photo`，转到[普通实况流程](photo.md)，保留全段帧和封面位置。以下两种用法任选其一。
 
 ```bash
 python3 "$L" restore Live-v1.zip --out Recovered
@@ -28,17 +28,18 @@ python3 "$L" animate Recovered/Cover.png --confirmed "$OK" --poses EditedFrames 
 先准备静态图或选定原视频片段。以下命令二选一。
 
 ```bash
-python3 "$L" cover source.png --out Cover.png
-python3 "$L" cover input.mp4 --start 0.2 --end 1.8 --out Cover.png
+python3 "$L" cover source.png --mode wallpaper --out Cover.png
+python3 "$L" cover input.mp4 --mode wallpaper --start 0.2 --end 1.8 --out Cover.png
 ```
 
+- 新建封面须指定 `--mode`。省略时返回 `WAIT_FOR_PURPOSE`，先确认用途再继续。`animate` 沿用封面计划里的模式，旧版计划仍按锁屏处理。
 - 图片按 9∶16 填满画面，不额外放大预留边缘。`--focus X Y` 指定横向、纵向多余部分的裁切位置，0 靠左或靠上，1 靠右或靠下，默认均为 0.5。检查 `upscaled` 和实际画质。
 - 视频默认选择末尾约 2 秒。时间以秒计，包含起点，不含终点。按实际显示时间选取 14 个不同帧位，封面取区间内最后一帧。用户指定倒序时才使用 `--reverse`，封面改取最早一帧。先将 HDR 源映射为 SDR 并检查色彩。
 - 保留 `Cover.png`、`Cover.plan.json` 和这次返回的 `cover_sha256`。收到 `WAIT_FOR_COVER_APPROVAL` 时，若用户已明确指定原样采用该画面且处理未改变构图或内容，可沿用选择。否则只展示封面，结束本轮等待明确回复。
 
 ## 确认封面后运行 animate，先生成唤醒模拟
 
-把已获确认的版本摘要赋给 `OK`。如果用户重新上传并明确确认了原版 PNG，核对版本后可自行计算该文件的 SHA-256。不要从未确认的新文件取值，也无需让用户计算摘要。
+把已获确认的版本摘要赋给 `OK`。如果用户重新上传并明确确认了原版 PNG，核对版本后可自行计算该文件的 SHA-256。只有已确认的 PNG、没有同名计划文件时，在锁屏 `animate` 命令里加 `--mode wallpaper`。不要从未确认的新文件取值，也无需让用户计算摘要。
 
 静态图片只提供定格画面。Agent 在工作目录自行制作动效，然后选择下列一种输入。以下命令默认仅生成预览，显式添加 `--draft` 效果相同。将输出放在素材目录之外，保留原始输入供正式封装。
 

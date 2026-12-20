@@ -64,6 +64,12 @@ class PreflightTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'minterpolate'):
                     live.preflight()
 
+    def test_photo_preflight_does_not_require_wake_interpolation(self):
+        with patch('shutil.which', return_value='found'), patch('live.run'), \
+             patch('live.make_heic',return_value=b''), patch('live.heic_rgb'), \
+             patch('live.ff',side_effect=[b' V..... libx264\n V..... libx265\n A..... aac\n']):
+            self.assertEqual(live.preflight('photo')['status'],'READY')
+
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
     def test_unreadable_heic_blocks_production(self):
         with patch('live.heic_rgb', side_effect=ValueError('no decoder')):
@@ -162,6 +168,28 @@ class ContinuityTests(unittest.TestCase):
 
 
 class ApprovalTests(unittest.TestCase):
+    def test_new_work_without_purpose_stops_before_reading_the_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            result = cli('cover', root/'missing.png', '--out', root/'Cover.png')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['status'], 'WAIT_FOR_PURPOSE')
+            self.assertFalse(list(root.iterdir()))
+
+    def test_standalone_cover_needs_a_mode_but_legacy_plan_is_wallpaper(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cover = root/'Approved.png'
+            Image.new('RGB', (1620,2880)).save(cover)
+            approved = live.digest(cover)
+            args = ('animate',cover,'--confirmed',approved,'--poses',root,'--out',root/'Test')
+            result = cli(*args)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads(result.stdout)['status'],'WAIT_FOR_PURPOSE')
+            (root/'Approved.plan.json').write_text(json.dumps(dict(kind='image',cover_sha256=approved)))
+            self.assertIn('14',cli(*args).stderr)
+            self.assertFalse(list(root.glob('Test*')))
+
     def test_cover_preserves_framing_and_stops_for_approval(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -169,7 +197,7 @@ class ApprovalTests(unittest.TestCase):
             image = Image.new('RGB', (1620,2880))
             image.putpixel((0,0), (255,255,255))
             image.save(source)
-            plan = json.loads(cli('cover', source, '--out', cover).stdout)
+            plan = json.loads(cli('cover', source, '--mode', 'wallpaper', '--out', cover).stdout)
             self.assertEqual(plan['status'], 'WAIT_FOR_COVER_APPROVAL')
             self.assertEqual(set(root.iterdir()), {source, cover, root/'Cover.plan.json'})
             with Image.open(cover) as confirmed:
@@ -182,6 +210,118 @@ class ApprovalTests(unittest.TestCase):
             self.assertIn('video', cli(*args, '--source', source).stderr)
             self.assertIn('14', cli(*args, '--poses', root).stderr)
             self.assertFalse(list(root.glob('job*')))
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
+class PhotoTests(unittest.TestCase):
+    def test_photo_video_uses_display_time_and_explicit_poster(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root/'input.mov'
+            pair.ff('-f','lavfi','-i','testsrc2=s=96x64:r=24:d=4','-c:v','png',source)
+            result = cli('cover',source,'--mode','photo','--poster','0','--out',root/'First.png')
+            self.assertEqual(result.returncode,0,result.stderr)
+            plan = json.loads(result.stdout)
+            self.assertEqual(plan['poster'],0)
+            self.assertEqual(len(plan['frames']),90)
+            self.assertEqual((plan['frames'][0],plan['frames'][45],plan['frames'][-1]), (0,36,71))
+            invalid = cli('cover',source,'--mode','photo','--poster','90','--out',root/'Invalid.png')
+            self.assertNotEqual(invalid.returncode,0)
+            self.assertFalse(list(root.glob('Invalid*')))
+
+    def test_landscape_preview_package_recheck_and_restore_full_motion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            poses = root/'poses'
+            poses.mkdir()
+            for i in range(45):
+                Image.new('RGB', (160,90), (20+4*i,80,90)).save(poses/f'{i:03}.png')
+            cover = root/'Cover.png'
+            result = cli('cover', poses/'012.png', '--mode','photo','--out',cover)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads(result.stdout)
+            self.assertEqual(plan['status'], 'WAIT_FOR_COVER_APPROVAL')
+            self.assertEqual(plan['size'], [160,90])
+            self.assertEqual(json.loads((root/'Cover.plan.json').read_text())['mode'], 'photo')
+            args = (cover, '--confirmed', plan['cover_sha256'], '--poses', poses, '--out', root/'Album')
+            self.assertNotEqual(cli('animate', *args, '--mode','wallpaper').returncode, 0)
+            self.assertNotEqual(cli('animate', *args, '--poster','37').returncode, 0)
+            self.assertFalse(list(root.glob('Album*')))
+            draft = cli('animate', *args, '--poster','12')
+            self.assertEqual(draft.returncode, 0, draft.stderr)
+            review = json.loads(draft.stdout)
+            self.assertEqual(review['status'], 'WAIT_FOR_MOTION_APPROVAL')
+            self.assertNotIn('wallpaper_hint', review)
+            self.assertFalse((root/'Album.zip').exists())
+            self.assertFalse((root/'Album-transitions.jpg').exists())
+            approved = ('--poster','12','--confirmed-motion',review['motion_sha256'])
+            last = poses/'044.png'
+            original = last.read_bytes()
+            shutil.copyfile(poses/'000.png', last)
+            self.assertNotEqual(cli('animate', *args, *approved).returncode, 0)
+            self.assertFalse((root/'Album.zip').exists())
+            last.write_bytes(original)
+            result = cli('animate', *args, *approved)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path = root/'Album.zip'
+            report = json.loads(cli('check', path).stdout)
+            self.assertEqual((report['mode'], report['poster'], report['cover_size']), ('photo',12,[160,90]))
+            self.assertNotIn('wallpaper_hint', report)
+            self.assertEqual(report['tracks'][-1]['time_s'], .4)
+            self.assertTrue(check.inspect(path)['tag17_matches'])
+            self.assertNotEqual(cli('check',path,'--mode','wallpaper').returncode, 0)
+            feedback = root/'report.md'
+            result = cli('report',path,'--photos','yes','--out',feedback)
+            self.assertEqual(result.returncode,0,result.stderr)
+            body = feedback.read_text(encoding='utf-8')
+            self.assertIn('普通实况照片',body)
+            self.assertNotIn('锁屏',body)
+            mov,_,_ = check.unpack(path, root)
+            self.assertEqual((root/'Album-preview.mp4').read_bytes(), Path(review['preview']).read_bytes())
+            for video in (mov, review['preview']):
+                v = pair.probe(video)['streams'][0]
+                self.assertEqual((v['width'],v['height'],v['avg_frame_rate'],float(v['duration'])), (160,90,'30/1',1.5))
+                rgb = pair.ff('-i',video,'-map','0:v:0','-vf','crop=2:2','-pix_fmt','rgb24','-f','rawvideo','-')
+                np.testing.assert_allclose(list(rgb[::12]), 20+4*np.arange(45), atol=5)
+            restored = cli('restore',path,'--out',root/'edit','--preview')
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            data = json.loads(restored.stdout)
+            self.assertEqual((data['mode'],data['poster']), ('photo',12))
+            self.assertEqual(len(list(Path(data['poses']).glob('*.png'))), 45)
+            again = cli('animate',data['cover'],'--confirmed',data['cover_sha256'],'--poses',data['poses'],
+                        '--out',root/'Next')
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(json.loads(again.stdout)['poster'], 12)
+            with zipfile.ZipFile(path) as archive:
+                archive.extractall(root)
+            movie = root/'Album.pvt'/'Album.MOV'
+            movie.write_bytes(movie.read_bytes().replace(pair.TIME_KEY, b'x'*len(pair.TIME_KEY)))
+            self.assertNotEqual(cli('check',root/'Album.pvt').returncode, 0)
+
+    def test_square_video_keeps_speed_and_midpoint_in_both_directions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            video = root/'input.mov'
+            pixels = b''.join(bytes([3*n])*64*64*3 for n in range(60))
+            pair.ff('-f','rawvideo','-pix_fmt','rgb24','-s','64x64','-r','30','-i','pipe:0',
+                    '-c:v','png',video,data=pixels)
+            for reverse in (False,True):
+                cover = root/f'Cover{reverse}.png'
+                timing = ['--start','0.5','--end','1.5'] + (['--reverse'] if reverse else [])
+                result = cli('cover',video,'--mode','photo',*timing,'--out',cover)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertEqual(plan['poster'],15)
+                with Image.open(cover) as frame:
+                    self.assertEqual(frame.size,(64,64))
+                    self.assertEqual(frame.getpixel((0,0))[0], 87 if reverse else 90)
+                args = (cover,'--confirmed',plan['cover_sha256'],'--out',root/f'Album{reverse}')
+                src = ['--clip',video,*timing] if reverse else ['--source',video]
+                result = preview_and_package(*args,*src)
+                self.assertEqual(result.returncode,0,result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report['tracks'][0]['samples'],30)
+                self.assertEqual(report['tracks'][-1]['time_s'],.5)
 
 
 class ReportTests(unittest.TestCase):
@@ -293,7 +433,7 @@ class PackageTests(unittest.TestCase):
         for i in range(14):
             Image.new('RGB', (90,160), (16+12*i,80,90)).save(poses/f'{i:03}.png')
         cover = cls.root/'Cover.png'
-        plan = json.loads(cli('cover', poses/'013.png', '--out', cover).stdout)
+        plan = json.loads(cli('cover', poses/'013.png', '--mode', 'wallpaper', '--out', cover).stdout)
         cls.approved = plan['cover_sha256']
         result = preview_and_package(cover, '--confirmed', plan['cover_sha256'],
                                      '--poses', poses, '--out', cls.root/'Sample')
@@ -361,7 +501,7 @@ class PackageTests(unittest.TestCase):
         pixels = b''.join(bytes([n])*90*160*3 for n in range(120))
         pair.ff('-f','rawvideo','-pix_fmt','rgb24','-s','90x160','-r','60','-i','pipe:0',
                 '-vf',r'select=lt(t\,1)+not(mod(n\,5))','-fps_mode','vfr','-c:v','png',video,data=pixels)
-        result = cli('cover', video, '--end', '1.62', '--out', cover)
+        result = cli('cover', video, '--mode', 'wallpaper', '--end', '1.62', '--out', cover)
         self.assertEqual(result.returncode, 0, result.stderr)
         with Image.open(cover) as image:
             self.assertEqual(image.getpixel((0,0)), (95,95,95))
@@ -371,7 +511,7 @@ class PackageTests(unittest.TestCase):
             result = cli(*args, flag, video, *timing, '--out', self.root/flag[2:])
             self.assertEqual(result.returncode, 0, result.stderr)
         short = self.root/'short.png'
-        self.assertIn('14', cli('cover', video, '--start','1.01','--end','1.9','--out',short).stderr)
+        self.assertIn('14', cli('cover', video, '--mode','wallpaper','--start','1.01','--end','1.9','--out',short).stderr)
         self.assertFalse(short.exists())
 
     def test_v2_archive_and_timeline(self):

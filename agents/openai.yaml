@@ -1,7 +1,7 @@
 interface:
-  display_name: iPhone 实况锁屏壁纸
-  short_description: "用图片、视频或一句话制作实况壁纸，先确认封面，再预览锁屏唤醒动效"
-  default_prompt: "用 $iphone-live-wallpaper 制作 iPhone 实况锁屏壁纸，先让我确认静态封面，再看唤醒模拟，确认动效后再生成实况。"
+  display_name: "prompt-to-live"
+  short_description: "用图片、视频或一句话制作 iPhone Live Photo 或实况锁屏壁纸，先确认用途，再看封面和动效"
+  default_prompt: "用 $prompt-to-live 做一张 Live Photo。若我还没说明用途，请先问我用于锁屏还是普通实况照片，等我选择后再制作。"
   icon_small: assets/icon.svg
   icon_large: assets/icon.svg
 policy:

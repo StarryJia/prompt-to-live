@@ -11,6 +11,7 @@ import uuid
 import zipfile
 import shutil
 from pair import (KEY, COUNT, MOTION, FPS, SCALE, STEP, W, H, SW, SH, PACKINFO, ID_KEY,
+                  PHOTO_FPS, PHOTO_STEP, photo_video_size,
                   INFO_KEY, TIME_KEY, TRANSFORM, boxes, sub, exif_payload, mebx_data, ff, run, probe, u, h)
 
 
@@ -64,7 +65,12 @@ def unpack(path, tmp, strict=False):
     return paths['.mov'], paths['.heic'], paths['.plist']
 
 
-def still_id(path, strict=False):
+def still_size(path):
+    meta = sub(path.read_bytes(),b'meta')[4:]
+    return struct.unpack('>II',sub(meta,b'iprp',b'ipco',b'ispe')[4:])
+
+
+def still_id(path, strict=False, size=(SW,SH)):
     # Follow the metadata item location rather than matching arbitrary UUID-like strings.
     data = path.read_bytes()
     meta = sub(data,b'meta')[4:]
@@ -85,7 +91,7 @@ def still_id(path, strict=False):
     uid = note[32:68].decode('ascii')
     if strict:
         # Pillow returns bytes for both BYTE and UNDEFINED. Check the encoded types too.
-        need(len(entry)==n and entry==exif_payload(uid), 'V2 EXIF mismatch (Apple Make, MakerNote type 7 or layout)')
+        need(len(entry)==n and entry==exif_payload(uid,size), 'V2 EXIF mismatch (Apple Make, MakerNote type 7 or layout)')
     return uid
 
 
@@ -112,18 +118,19 @@ def mov_summary(mov):
             p['streams'],by_track,movie)
 
 
-def small_movie(path):
-    buf = ff('-i',path,'-map','0:v:0','-frames:v','60','-vf','scale=270:480:flags=area',
+def small_movie(path, count=COUNT, size=(270,480)):
+    w,ht = size
+    buf = ff('-i',path,'-map','0:v:0','-frames:v',str(count),'-vf',f'scale={w}:{ht}:flags=area',
              '-fps_mode','passthrough','-pix_fmt','rgb24','-f','rawvideo','-')
-    need(len(buf)==COUNT*270*480*3,"Movie does not decode into 60 pictures")
-    return np.frombuffer(buf,dtype='uint8').reshape(COUNT,480,270,3)
+    need(len(buf)==count*w*ht*3,f"Movie does not decode into {count} pictures")
+    return np.frombuffer(buf,dtype='uint8').reshape(count,ht,w,3)
 
 
-def heic_rgb(path, tmp):
+def heic_rgb(path, tmp, size=(SW,SH)):
     try:
         raw = ff('-i',path,'-frames:v','1','-pix_fmt','rgb24','-f','rawvideo','-')
-        need(len(raw)==SW*SH*3,'Incorrect decoded cover size')
-        return Image.frombytes('RGB',(SW,SH),raw)
+        need(len(raw)==size[0]*size[1]*3,'Incorrect decoded cover size')
+        return Image.frombytes('RGB',size,raw)
     except ValueError:
         dst = tmp/'decoded.png'
         if shutil.which('heif-convert'):
@@ -133,12 +140,12 @@ def heic_rgb(path, tmp):
         else:
             raise
         with Image.open(dst) as im:
-            need(im.size==(SW,SH),'Incorrect decoded cover size')
+            need(im.size==size,'Incorrect decoded cover size')
             return im.convert('RGB')
 
 
 def compare(cover, frame):
-    a = np.array(cover.resize((270,480),Image.Resampling.LANCZOS),dtype=np.float32)
+    a = np.array(cover.resize(frame.size,Image.Resampling.LANCZOS),dtype=np.float32)
     b = np.asarray(frame,dtype=np.float32)
     d = np.abs(a-b)
     return round(float(d.mean()),3),round(float(np.percentile(d,98)),2)
@@ -274,47 +281,90 @@ def continuity(frames):
                 wallpaper_hint=hint)
 
 
-def validate(path, work, *, board=None):
+def photo_sheet(path, dest, count, poster, size):
+    # Sample both sides of the poster at the original aspect ratio.
+    w,ht = (max(1,round(n*min(1,320/max(size)))) for n in size)
+    frames = small_movie(path,count,(w,ht))
+    if not dest:
+        return
+    indices = sorted(set(np.linspace(0,count-1,11,dtype=int)) | {poster})
+    cols = min(4,len(indices))
+    cell = max(w,96)+6
+    canvas = Image.new('RGB',(cols*cell,((len(indices)+cols-1)//cols)*(ht+26)),(20,23,27))
+    pen = ImageDraw.Draw(canvas)
+    for i,k in enumerate(indices):
+        x,y = i%cols*cell+3,i//cols*(ht+26)+3
+        canvas.paste(Image.fromarray(frames[k]),(x,y+19))
+        pen.text((x,y),f'frame {k}' + ('  cover' if k==poster else ''),fill='white')
+    canvas.save(dest,quality=92)
+
+
+def photo_timing(info):
+    video,_,key = info['tracks']
+    count,pts = video['samples'],key['first_pts']
+    need(count>=2 and key['samples']==1 and key['time_base']=='1/600' and pts is not None
+         and 0<=pts<count*PHOTO_STEP and pts%PHOTO_STEP==0, 'Invalid photo poster time')
+    return count,pts//PHOTO_STEP
+
+
+def validate(path, work, *, board=None, mode=None):
     mov,still,pl = unpack(path,work,strict=True)
     need(pl and still and plistlib.loads(pl.read_bytes())==PACKINFO, "PVT metadata.plist missing/invalid")
-    uid = still_id(still,strict=True)
     info,streams,packets,raw = mov_summary(mov)
+    codecs = [s.get('codec_tag_string') for s in streams]
+    photo = codecs==['hvc1','mp4a','mebx']
+    need(photo or codecs==['hvc1','mp4a','mebx','mebx'], "Expected HEVC, AAC and timed metadata")
+    info['mode'] = 'photo' if photo else 'wallpaper'
+    need(mode is None or info['mode']==mode, "Live Photo mode mismatch")
+    size = still_size(still) if photo else (SW,SH)
+    uid = still_id(still,strict=True,size=size)
     need(str(uuid.UUID(uid)).upper()==uid and info['id']==uid,"HEIC and MOV identifiers differ")
-    need([s.get('codec_tag_string') for s in streams]==['hvc1','mp4a','mebx','mebx'], "Expected HEVC, AAC, and two mebx tracks")
+    count,step,fps,poster = COUNT,STEP,FPS,KEY
+    video_size = (W,H)
+    if photo:
+        count,poster = photo_timing(info)
+        step,fps = PHOTO_STEP,PHOTO_FPS
+        video_size = photo_video_size(size)
     v = streams[0]
-    need(v.get('codec_name')=='hevc' and (v['width'],v['height'],v['pix_fmt'])==(W,H,'yuv420p') and
-         Fraction(v['avg_frame_rate'])==FPS and v['duration_ts']==SCALE, "Movie format mismatch")
+    need(v.get('codec_name')=='hevc' and (v['width'],v['height'])==video_size and v['pix_fmt']=='yuv420p' and
+         Fraction(v['avg_frame_rate'])==fps and v['duration_ts']==count*step, "Movie format mismatch")
     need(all(v.get(k)=='bt709' for k in ('color_space','color_transfer','color_primaries')),
          'Expected SDR BT.709 video')
     audio = streams[1]
     need(audio.get('codec_name')=='aac' and audio.get('channels')==2 and
          audio.get('sample_rate')=='44100' and audio.get('time_base')=='1/44100' and
-         audio.get('duration_ts')==44100, 'Expected one second of stereo AAC')
-    pcm = ff('-i',mov,'-map','0:a:0','-t','1','-f','s16le','-')
-    need(len(pcm)==44100*2*2 and not any(pcm), 'Expected silent AAC')
+         audio.get('duration_ts')==44100*count//fps, 'Expected matching stereo AAC duration')
+    pcm = ff('-i',mov,'-map','0:a:0','-t',str(count/fps),'-f','s16le','-')
+    need(len(pcm)==44100*count//fps*2*2 and not any(pcm), 'Expected silent AAC')
     t = [i for k,i in boxes(sub(raw,b'moov')) if k==b'trak']
-    for i in [0,2,3]:
+    for i in [0,*range(2,len(streams))]:
         need(streams[i]['time_base']=='1/600', "Timing drift")
-        want = [KEY*STEP] if i==3 else list(range(0,COUNT*STEP,STEP))
+        want = [poster*step] if i==len(streams)-1 else list(range(0,count*step,step))
         need([z['pts'] for z in packets[i]]==want, "Nonuniform video or metadata timing")
-    for idx,(keys,payload,count,step,delay) in enumerate(mebx_data(),2):
+    for idx,(keys,payload,samples,delta,delay) in enumerate(mebx_data(poster if photo else None),2):
         tk = t[idx]
         sd = sub(tk,b'mdia',b'minf',b'stbl',b'stsd')
         need(sub(sub(sd[8:],b'mebx')[8:],b'keys')==keys and
              sub(tk,b'tref',b'cdsc')==u(1), "Metadata declaration or reference incorrect")
-        need(sub(tk,b'mdia',b'minf',b'stbl',b'stts')[4:]==u(1,count,step), "Metadata duration incorrect")
+        need(sub(tk,b'mdia',b'minf',b'stbl',b'stts')[4:]==u(1,samples,delta), "Metadata duration incorrect")
         for pkt in packets[idx]:
             a=int(pkt['pos'])
             need(raw[a:a+int(pkt['size'])]==payload,'Invalid timed sample')
-    still_rgb=heic_rgb(still,work)
-    frames=small_movie(mov)
+    still_rgb=heic_rgb(still,work,size)
     # Compare the same decoding and resampling path. A second YUV downsample
     # shifts thin high-contrast edges by a pixel in scaled motion previews.
-    rgb=ff('-i',mov,'-map','0:v:0','-vf',f"select=eq(n\\,{KEY})",'-frames:v','1',
+    rgb=ff('-i',mov,'-map','0:v:0','-vf',f"select=eq(n\\,{poster})",'-frames:v','1',
            '-pix_fmt','rgb24','-f','rawvideo','-')
-    match=Image.frombytes('RGB',(W,H),rgb).resize((270,480),Image.Resampling.LANCZOS)
+    match=Image.frombytes('RGB',video_size,rgb)
+    match.thumbnail((480,480),Image.Resampling.LANCZOS,reducing_gap=None)
     mean,p98=compare(still_rgb,match)
     need(mean<5 and p98<20, f"Cover jump or color mismatch: {mean=}, {p98=}")
+    info.update(poster=poster,cover_size=list(size),cover_mae=mean,cover_error_p98=p98)
+    if photo:
+        photo_sheet(mov,board,count,poster,video_size)
+        info.update(status="file checks passed, iPhone Photos untested",first=0)
+        return info
+    frames=small_movie(mov)
     first=KEY-MOTION
     info.update(continuity(frames))
     for edge in (frames[:,:,0:4],frames[:,:,-4:],frames[:,:4],frames[:,-4:]):
@@ -323,8 +373,7 @@ def validate(path, work, *, board=None):
             break
     if board:
         sheet(frames,board,first,KEY)
-    info.update(status="file checks passed, iPhone wake untested",poster=KEY,
-                cover_size=[SW,SH],cover_mae=mean,cover_error_p98=p98,first=first)
+    info.update(status="file checks passed, iPhone wake untested",first=first)
     return info
 
 

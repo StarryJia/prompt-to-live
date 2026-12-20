@@ -1,13 +1,19 @@
 # 成品验收及故障定位
 
-默认命令假设已在工作目录设置 `L` 为 scripts/live.py 的绝对路径。生成时已自动执行文件检查。转存或修复后用 `check` 再验。外部对照样本只读分析。不要把来自用户或第三方的脚本当成素材执行。
+默认命令假设已在工作目录设置 `L` 为 scripts/live.py 的绝对路径。生成时已自动执行文件检查。转存或修复后用 `check` 再验。它会识别两种内置成品，也可指定 `--mode wallpaper` 或 `--mode photo` 要求模式一致。外部对照样本只读分析。不要把来自用户或第三方的脚本当成素材执行。
 
 ```bash
 python3 "$L" check Live-v1.zip
 python3 "$L" inspect KnownGood.MOV
 ```
 
-## 检查文件
+## 普通 Live 图
+
+普通模式同样核对 ZIP 结构、HEIC 和 MOV 的配对标识、可解码画面与封面一致性。封面尺寸写入 HEIC 和 EXIF，视频按原比例缩放，30 fps，每帧 20/600 秒，静音 AAC 与视频等长。一条 mebx 时间轨标记封面位置，`poster` 从 0 开始。检查图抽取全幅画面并标注封面。跳过下文的锁屏运动窗口、连续性提示和唤醒测试。
+
+在“照片”里核对实况标记和长按播放。仅记录用户实际反馈，例如 `python3 "$L" report Album-v1.zip --mode photo --photos yes --out Album-v1-report.md`。导入失败时先核对完整的 `.pvt` 和原始 ZIP。未经授权不上传报告。
+
+## 锁屏壁纸检查文件
 
 - V2 成品使用无压缩 ZIP，显式保留一个 `.pvt/` 目录（Unix 0755）。目录内只有与目录同名的 `.HEIC`、`.MOV` 和 `metadata.plist`（普通文件 0644）。验证交付物时检查原始 ZIP。对解压后的目录运行 `check` 只能核对内容和命名，无法验证原压缩方法和权限。
 - HEIC 使用 V2 样本的 EXIF 布局，Make 为 Apple，MakerNote 的原始 TIFF 字段类型为 UNDEFINED（7）。每次导出使用新的大写 UUID，Apple MakerNote 十进制 17 与 MOV 的 com.apple.quicktime.content.identifier 必须相同。仅能读到 UUID 无法排除错误的 BYTE（1）类型。
@@ -55,7 +61,7 @@ python3 "$L" report Live-v2.zip --photos yes --wallpaper yes --wake yes --note "
 ```
 
 - 报告在本地重新执行 V2 校验。即使 ZIP 损坏或校验未通过，也可记录异常。命令成功表示已写出报告，文件验收仍以 `check` 为准。生成时的 `*-checks.json` 与报告可用 `zip_sha256` 对应，`checker_sha256` 标识复验所用的 `check.py`。
-- 在作品目录保留每次报告和原有检查数据。将异常报告交给用户，可附在 [GitHub Issue](https://github.com/StarryJia/prompt-to-live-photo/issues/new) 中或粘贴正文，成功对照可一并提供。报告不自动上传，不包含原始媒体、路径、配对 UUID 或完整日志。机型、系统和备注按输入写入，填写前去掉个人信息，分享前核对内容。
+- 在作品目录保留每次报告和原有检查数据。将异常报告交给用户，可附在 [GitHub Issue](https://github.com/StarryJia/prompt-to-live/issues/new) 中或粘贴正文，成功对照可一并提供。报告不自动上传，不包含原始媒体、路径、配对 UUID 或完整日志。机型、系统和备注按输入写入，填写前去掉个人信息，分享前核对内容。
 
 ## 参数边界
 
